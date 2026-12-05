@@ -459,8 +459,18 @@ function badges(services) {
 
 async function viewSongs(arg) {
   if (arg === "check") return viewSuggestions();
-  if (!songs) songs = await api("songs");
   const job = await api("job");
+  if (job && job.finished && job.result && matchCard.seen !== job) {
+    // A run finished since the list was loaded: reload it, and say what changed.
+    if (matchCard.seen !== undefined) {
+      const r = job.result;
+      toast(`Matching ${r.stopped ? "stopped" : "done"}: ${r.isrcs_found} recording codes, ${r.merged} songs merged, ` +
+        `${r.linked} linked to Qobuz, ${r.suggested} to check, ${r.not_found} not on Qobuz.`, "ok");
+    }
+    matchCard.seen = job;
+    songs = null;
+  }
+  if (!songs) songs = await api("songs");
   const has = (s, k) => !!s.services[k];
   const counts = {
     all: songs.length,
@@ -543,22 +553,16 @@ function matchCard(job) {
       h("span", { class: "spacer" }), h("button", { class: "small", onclick: async () => { await api("job/stop", {}); toast("Stopping after the current song…"); } }, "Stop")),
       h("div", { class: "progress" }, h("div", { style: `width:${pct}%` })),
       h("p", { class: "muted small" }, "You can keep using Segue meanwhile. Stopping is safe: the next run continues where this one stopped."));
+    if (matchCard.seen === undefined) matchCard.seen = null;  // report the result when it finishes
     setTimeout(() => { if (location.hash.startsWith("#/songs")) render(); }, 1500);
     return card;
-  }
-  if (job && job.finished && job.result && !matchCard.reported) {
-    matchCard.reported = true;
-    const r = job.result;
-    toast(`Matching ${r.stopped ? "stopped" : "done"}: ${r.isrcs_found} recording codes, ${r.merged} songs merged, ` +
-      `${r.linked} linked to Qobuz, ${r.suggested} to check, ${r.not_found} not on Qobuz.`, "ok");
-    songs = null;
   }
   if (job && job.error) card.append(h("div", { class: "notice danger" }, "The last run stopped with an error: " + job.error));
   card.append(h("div", { class: "row" },
     h("div", { style: "flex:1;min-width:240px" }, h("strong", {}, "Match songs across services"),
       h("p", { class: "muted small", style: "margin:4px 0 0" }, "Finds which songs are the same on Spotify and Qobuz, and looks up Spotify-only songs in the Qobuz catalogue. The first run takes a while; later runs only check new songs.")),
     h("button", { class: "primary", onclick: async () => {
-      try { await api("match", {}); matchCard.reported = false; render(); } catch (e) { toast(e.message, "error"); }
+      try { matchCard.seen = null; await api("match", {}); render(); } catch (e) { toast(e.message, "error"); }
     } }, "Match songs")));
   return card;
 }
