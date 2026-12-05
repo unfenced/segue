@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .. import __version__, actions, analysis, backup, changes, dupes, remote, select
 from ..changes import ChangeError
-from ..connectors import qobuz, qobuz_probe
+from ..connectors import qobuz, qobuz_probe, spotify_web, spotify_web_probe
 from ..connectors.common import SecretFile
 from ..formats import read_playlists
 from ..remote import RemoteError
@@ -47,8 +47,14 @@ class App:
     def services(self) -> dict:
         if self._services is not None:
             return self._services()
+        found = {}
         session = SecretFile(self.db_path.parent / "qobuz.json")
-        return {"qobuz": qobuz.QobuzService(qobuz.QobuzClient(session))} if session.load() else {}
+        if session.load():
+            found["qobuz"] = qobuz.QobuzService(qobuz.QobuzClient(session))
+        session = SecretFile(self.db_path.parent / "spotify_web.json")
+        if session.load():
+            found["spotify"] = spotify_web.SpotifyWebService(spotify_web.SpotifyWebClient(session))
+        return found
 
     @property
     def backup_folder(self) -> Path:
@@ -67,7 +73,7 @@ class App:
             try:
                 with self.store() as store:
                     return 200, handler(store, *args, query=query, body=body)
-            except (ValueError, KeyError, ChangeError, RemoteError, qobuz.QobuzError) as e:
+            except (ValueError, KeyError, ChangeError, RemoteError, qobuz.QobuzError, spotify_web.SpotifyWebError) as e:
                 return 400, {"error": e.args[0] if isinstance(e, KeyError) else str(e)}
 
     # Overview
@@ -93,7 +99,7 @@ class App:
     def _service_status(self, store: Store) -> dict:
         return {
             "qobuz": {"connected": "qobuz" in self.services(), "last_pull": remote.last_pull(store, "qobuz")},
-            "spotify": {"connected": False, "available": False},
+            "spotify": {"connected": "spotify" in self.services(), "last_pull": remote.last_pull(store, "spotify")},
         }
 
     # Library
@@ -227,9 +233,10 @@ class App:
     # Services
 
     def post_pull(self, store: Store, query, body):
-        service = self.services().get(body.get("service", "qobuz"))
+        name = body.get("service", "qobuz")
+        service = self.services().get(name)
         if service is None:
-            raise ValueError("connect Qobuz first")
+            raise ValueError(f"connect {name.capitalize()} first")
         r = remote.pull(store, service)
         return {"added": r.added, "updated": r.updated, "removed": r.removed, "unchanged": r.unchanged}
 
@@ -245,6 +252,22 @@ class App:
 
     def post_qobuz_disconnect(self, store: Store, query, body):
         return {"disconnected": SecretFile(self.db_path.parent / "qobuz.json").clear()}
+
+    def post_spotify_connect(self, store: Store, query, body):
+        session = {"sp_dc": spotify_web.parse_cookie(body.get("raw", ""))}
+        me = spotify_web.SpotifyWebClient(session).me()
+        SecretFile(self.db_path.parent / "spotify_web.json").save(session)
+        return {"connected": True, "name": me.get("name") or me["username"]}
+
+    def post_spotify_disconnect(self, store: Store, query, body):
+        return {"disconnected": SecretFile(self.db_path.parent / "spotify_web.json").clear()}
+
+    def post_spotify_probe(self, store: Store, query, body):
+        service = self.services().get("spotify")
+        if service is None:
+            raise ValueError("connect Spotify first")
+        checks = spotify_web_probe.probe(service.client, bool(body.get("write")))
+        return {"checks": [c.__dict__ for c in checks], "summary": spotify_web_probe.summary(checks)}
 
     def post_qobuz_probe(self, store: Store, query, body):
         service = self.services().get("qobuz")

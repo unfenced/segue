@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 
 from ..model import Playlist, PlaylistEntry, PlaylistState, ServiceRef, Track
 from .common import SecretFile, Transport, urllib_transport
+from .entries import EntryService
 
 API_URL = "https://www.qobuz.com/api.json/0.2"
 SERVICE = "qobuz"
@@ -281,11 +282,12 @@ def plain_name(name: str) -> str:
     return " ".join(plain.split()) or "Untitled"
 
 
-class QobuzService:
+class QobuzService(EntryService):
     """What the commit and pull code need from Qobuz, in Segue's terms."""
 
     name = SERVICE
     display = "Qobuz"
+    liked_id = LIKED_ID
 
     def __init__(self, client: QobuzClient):
         self.client = client
@@ -329,147 +331,50 @@ class QobuzService:
         return Playlist(LIKED_NAME, [to_entry(item) for item in items if item.get("id") is not None],
                         source=ServiceRef(SERVICE, LIKED_ID), kind="liked")
 
-    def write(self, remote_id: str | None, remote: PlaylistState | None, target: PlaylistState | None,
-              track_id: Callable[[int, str | None, str | None], str | None]) -> tuple[str | None, list[str]]:
-        """Make the Qobuz playlist look like ``target``. Returns its (possibly new) ID and notes.
+    # Hooks for the shared edit-in-place logic (entries.EntryService)
 
-        ``remote`` is what Qobuz had at the last read; ``track_id(track_id, ref_service, ref_id)``
-        gives the Qobuz track ID for a library track, or None if it has no match on Qobuz.
-        """
-        notes: list[str] = []
-        kind = (target or remote).kind
-        if target is None:
-            if kind == "followed":
-                self.client.unsubscribe(remote_id)
-            elif kind != "liked":
-                self.client.delete_playlist(remote_id)
-            return None, notes
-        if kind == "liked":
-            return LIKED_ID, self._write_liked(remote, target, track_id)
+    def _items(self, remote_id: str) -> tuple[dict, list[tuple[str, str]]]:
+        details, items = self.client.playlist(remote_id)
+        return details, [(str(i.get("playlist_track_id")), str(i.get("id"))) for i in items]
 
-        if remote_id is None:
-            plain = plain_name(target.name)
-            remote_id = str(self.client.create_playlist(plain, target.description or "")["id"])
-            remote = PlaylistState(plain, target.description, entries=(), kind=target.kind)
-            self.client.sleep(PAUSE)
-        notes += self._write_details(remote_id, remote, target)
+    def _create(self, name: str, description: str) -> str:
+        remote_id = str(self.client.create_playlist(name, description)["id"])
+        self.client.sleep(PAUSE)
+        return remote_id
 
-        # Entries are matched by Qobuz's own entry ID (handle).
-        target_handles = {e.handle for e in target.entries if e.handle}
-        remote_handles = [e.handle for e in remote.entries if e.handle]
-        drop = [h for h in remote_handles if h not in target_handles]
-        if drop:
-            self.client.delete_tracks(remote_id, drop)
-        kept = set(remote_handles) - set(drop)
+    def _update(self, remote_id: str, name: str, description: str) -> None:
+        self.client.update_playlist(remote_id, name=name, description=description)
 
-        to_add: list[int] = []  # target positions of entries Qobuz doesn't have yet
-        add_ids: list[str] = []
-        unmatched = 0
-        for position, entry in enumerate(target.entries):
-            if entry.handle in kept:
-                continue
-            qobuz_id = track_id(entry.track_id, entry.ref_service, entry.ref_id)
-            if qobuz_id is None:
-                unmatched += 1
-                continue
-            to_add.append(position)
-            add_ids.append(qobuz_id)
-        if add_ids:
-            self.client.add_tracks(remote_id, add_ids)
-        if unmatched:
-            notes.append(f"{unmatched} track{'s' if unmatched != 1 else ''} have no match on Qobuz yet; "
-                         "they stay in Segue's copy")
+    def _delete(self, remote_id: str, kind: str) -> None:
+        if kind == "followed":
+            self.client.unsubscribe(remote_id)
+        else:
+            self.client.delete_playlist(remote_id)
 
-        # Read back to learn the new entries' IDs, then put everything in the target order.
-        # New entries are paired with target positions by track ID, in order.
-        items = self._read_settled(remote_id, expected=len(kept) + len(add_ids))
-        current = [str(item.get("playlist_track_id")) for item in items]
-        fresh: dict[str, list[str]] = {}
-        for item in items:
-            handle = str(item.get("playlist_track_id"))
-            if handle not in kept:
-                fresh.setdefault(str(item.get("id")), []).append(handle)
-        assigned = {}
-        for position, qobuz_id in zip(to_add, add_ids):
-            if fresh.get(qobuz_id):
-                assigned[position] = fresh[qobuz_id].pop(0)
-        missing = len(add_ids) - len(assigned)
-        if missing:
-            notes.append(f"Qobuz didn't keep {missing} of the added tracks (it may refuse a track that's "
-                         "already in the playlist)")
-        desired = []
-        for position, entry in enumerate(target.entries):
-            if entry.handle in kept:
-                desired.append(entry.handle)
-            elif position in assigned:
-                desired.append(assigned[position])
-        moves = self._reorder(remote_id, current, desired)
-        if moves:
-            notes.append(f"moved {moves} track{'s' if moves != 1 else ''} into place")
-        return remote_id, notes
+    def _remove_entries(self, remote_id: str, handles: list[str]) -> None:
+        self.client.delete_tracks(remote_id, handles)
 
-    def _read_settled(self, remote_id: str, expected: int, tries: int = 3) -> list[dict]:
-        """Read a playlist, waiting briefly if Qobuz still serves the version from before the change."""
-        _, items = self.client.playlist(remote_id)
-        for _ in range(tries - 1):
-            if len(items) == expected:
-                break
-            self.client.sleep(1.5)
-            _, items = self.client.playlist(remote_id)
-        return items
+    def _append(self, remote_id: str, track_ids: list[str]) -> None:
+        self.client.add_tracks(remote_id, track_ids)
 
-    def _write_details(self, remote_id: str, remote: PlaylistState, target: PlaylistState) -> list[str]:
-        if (remote.name, remote.description or "") == (target.name, target.description or ""):
+    def _move(self, remote_id: str, handles: list[str], index: int, before: str | None) -> None:
+        self.client.move_tracks(remote_id, handles, insert_before=index)
+
+    def _favorite(self, track_ids: list[str]) -> None:
+        self.client.favorite(track_ids)
+
+    def _unfavorite(self, track_ids: list[str]) -> None:
+        self.client.unfavorite(track_ids)
+
+    def _create_name(self, name: str) -> str:
+        return plain_name(name)
+
+    def _after_rename(self, remote_id: str, name: str) -> list[str]:
+        if plain_name(name) == name:
             return []
-        self.client.update_playlist(remote_id, name=target.name, description=target.description or "")
-        if plain_name(target.name) != target.name:
-            # Qobuz can lose names with emoji; check, and fall back to the plain name.
-            details, _ = self.client.playlist(remote_id)
-            if not (details.get("name") or "").strip():
-                self.client.update_playlist(remote_id, name=plain_name(target.name))
-                return [f"Qobuz doesn't keep emoji in names; saved as {plain_name(target.name)!r}"]
+        # Qobuz can lose names with emoji; check, and fall back to the plain name.
+        details, _ = self.client.playlist(remote_id)
+        if not (details.get("name") or "").strip():
+            self.client.update_playlist(remote_id, name=plain_name(name))
+            return [f"Qobuz doesn't keep emoji in names; saved as {plain_name(name)!r}"]
         return []
-
-    def _reorder(self, remote_id: str, current: list[str], desired: list[str]) -> int:
-        """Move entries so ``current`` becomes ``desired``, one run of entries per call.
-
-        Works front to back and only ever moves an entry towards the front, so
-        ``insert_before`` means the same whether Qobuz counts before or after removing it.
-        """
-        present = set(current)
-        desired = [h for h in desired if h in present]
-        calls = 0
-        for i, handle in enumerate(desired):
-            if current[i] == handle:
-                continue
-            j = current.index(handle)
-            run = 1
-            while i + run < len(desired) and j + run < len(current) and current[j + run] == desired[i + run]:
-                run += 1
-            moving = current[j:j + run]
-            self.client.move_tracks(remote_id, moving, insert_before=i)
-            del current[j:j + run]
-            current[i:i] = moving
-            calls += 1
-        return calls
-
-    def _write_liked(self, remote: PlaylistState | None, target: PlaylistState, track_id) -> list[str]:
-        have = {e.ref_id for e in (remote.entries if remote else ()) if e.ref_service == SERVICE}
-        want: list[str] = []
-        unmatched = 0
-        for entry in target.entries:
-            qobuz_id = track_id(entry.track_id, entry.ref_service, entry.ref_id)
-            if qobuz_id is None:
-                unmatched += 1
-            else:
-                want.append(qobuz_id)
-        add = [q for q in dict.fromkeys(want) if q not in have]
-        remove = [q for q in have if q not in set(want)]
-        if add:
-            self.client.favorite(add)
-        if remove:
-            self.client.unfavorite(remove)
-        notes = []
-        if unmatched:
-            notes.append(f"{unmatched} liked track{'s' if unmatched != 1 else ''} have no match on Qobuz yet")
-        return notes

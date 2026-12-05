@@ -1,12 +1,74 @@
 # Spotify
 
-How Segue connects to Spotify, what Spotify allows, and how to set it up.
+How Segue connects to Spotify, and how to set it up. It works with a **free** account: no
+Premium and no developer app.
 
-> **Coming next:** signing in with the Spotify web player's session cookie (`sp_dc`), the way
-> SongMirror does it. That needs no developer app and no Premium. The developer-app route below
-> needs the app's owner to have Premium.
+## How Segue signs in
 
-## What a development-mode app can do (October 2026)
+Like [SongMirror](https://github.com/ahnafnafee/songmirror), Segue uses your **web player
+session**: the `sp_dc` cookie that open.spotify.com keeps after you sign in. With it, Segue
+talks to Spotify the way the web player does.
+
+- **Login token:** Spotify's web player trades the cookie for a short-lived token at
+  `open.spotify.com/api/token`, with a one-time code made from a secret in the web player.
+  Spotify rotates those secrets. When it retires the ones Segue knows, Segue reads the current
+  ones from the web player and remembers them.
+- **Reading and most changes** go through the web player's own API ("pathfinder"):
+  your playlists (yours, collaborative and followed, including what's in followed ones),
+  their tracks and Liked Songs; adding, removing and moving tracks; liking; deleting.
+  Its requests carry codes ("query hashes") that also change with web player releases;
+  Segue re-reads them when Spotify says one is unknown.
+- **Creating and renaming** playlists use the web player's playlist service.
+- Every playlist entry has its own ID (`uid`), so Segue removes exactly the copy you removed
+  and moves tracks instead of re-adding them; they keep their date added.
+
+**What to know before you use it:**
+
+- **It's unofficial.** Spotify's developer terms don't allow it. The risk is to your Spotify
+  account; for personal use it's what SongMirror does too.
+- **It can break** when Spotify changes its web player. `segue spotify probe` (or
+  Services → Test in the interface) tells you quickly.
+- **The cookie is a login.** It stays valid for about a year, or until you sign out of
+  open.spotify.com. Segue keeps it in `~/.segue/spotify_web.json`, readable only by you, and
+  never sends it anywhere but Spotify.
+- **Not yet verified on a real account:** moving tracks and deleting playlists. SongMirror has
+  verified the other calls; the probe checks all of them on yours.
+
+## Setting it up
+
+1. Open **[open.spotify.com](https://open.spotify.com)** in your browser and sign in.
+2. Open the developer tools: `Cmd+Option+I` on a Mac (in Safari, first turn on
+   **Settings → Advanced → Show features for web developers**).
+3. Find the cookies:
+   - **Zen, Firefox:** **Storage** tab → **Cookies** → `https://open.spotify.com`
+   - **Chrome, Edge, Brave:** **Application** tab → **Cookies** → `https://open.spotify.com`
+   - **Safari:** **Storage** tab → **Cookies** → `open.spotify.com`
+4. Find the cookie named **`sp_dc`**, double-click its value, and copy it.
+5. In Segue: **Services → Connect Spotify**, paste, and click Connect. Or from a terminal:
+
+   ```bash
+   uv run segue spotify connect
+   ```
+
+6. Check what works on your account: **Services → Test changes**, or `uv run segue spotify probe`.
+   It reads first, then tests changes on a temporary playlist, "Segue test (safe to delete)",
+   which it always deletes again.
+7. **Read my library**, or `uv run segue pull spotify`. Your Liked Songs come in as
+   "Spotify Liked Songs".
+
+## Credits
+
+The web player endpoints, query hashes and their refresh come from
+[SongMirror](https://github.com/ahnafnafee/songmirror) (MIT). The one-time-code scheme and its
+seed secrets come from [SpotifyScraper](https://github.com/AliAkhtari78/SpotifyScraper) (MIT).
+Segue's code is its own.
+
+## Background: the official API for developer apps
+
+Segue doesn't use this route, because it needs the app's owner to have Premium. These notes
+explain why.
+
+### What a development-mode app can do (October 2026)
 
 Segue uses your own Spotify developer app in **development mode**: free, for up to 5 users,
 and enough for personal use. Spotify changed what these apps may do on
@@ -37,7 +99,7 @@ errors when reading or changing playlist tracks: they still called the old endpo
 - Whether **reordering** keeps each track's "date added". Spotify historically did; replacing
   a playlist's tracks wholesale doesn't.
 
-### What this means for Segue
+#### What this meant for Segue
 
 - **Followed playlists** show up in Segue with their names, but without their tracks. Segue can
   unfollow them, but it can't read or copy their contents.
@@ -49,53 +111,5 @@ errors when reading or changing playlist tracks: they still called the old endpo
 - A playlist deleted from Spotify can usually be recovered for a while from your account page
   (**Recover playlists**), in addition to Segue's own backups.
 
-## Setting up your Spotify developer app
-
-You need to do this once. Segue never sees your Spotify password: you log in on Spotify's own
-page, and Segue gets a token that only allows the permissions listed below.
-
-1. **Spotify Premium.** Since February 2026, the account that owns a development-mode app
-   needs an active Premium subscription, or the app stops working.
-2. Go to **[developer.spotify.com/dashboard](https://developer.spotify.com/dashboard)** and log
-   in with your Spotify account. The first time, Spotify asks you to accept its Developer
-   Terms; read and accept them yourself.
-3. Click **Create app** and fill in:
-   - **App name:** for example `Segue (personal)`
-   - **App description:** for example `Organizing my own playlists`
-   - **Redirect URI:** `http://127.0.0.1:8765/callback`. Type it exactly like this, then click
-     **Add**. Spotify doesn't accept `localhost`, only `127.0.0.1`.
-   - **Which API/SDKs are you planning to use?** tick **Web API**.
-   - Agree to the terms and click **Save**.
-4. Open the app's **Settings** and copy the **Client ID**. You don't need the client secret:
-   Segue uses the PKCE login flow, which works without one.
-5. Using a different Spotify account from the one that owns the app? Add that account under
-   **User Management** (name and email). The app's owner doesn't need this.
-6. Connect Segue:
-
-   ```bash
-   uv run segue spotify connect --client-id YOUR_CLIENT_ID
-   ```
-
-   Your browser opens Spotify's consent page; after you accept, Segue says who it's connected
-   as. Then check what your app can do:
-
-   ```bash
-   uv run segue spotify probe
-   ```
-
-   The probe reads your playlists and Liked Songs, and then asks before testing writes. Those
-   use a temporary private playlist named "Segue test (safe to delete)", which it deletes
-   again at the end. `--read-only` skips the write tests.
-
-**Permissions Segue asks for:** read your private and collaborative playlists
-(`playlist-read-private`, `playlist-read-collaborative`), change your playlists
-(`playlist-modify-private`, `playlist-modify-public`), read and change Liked Songs
-(`user-library-read`, `user-library-modify`), and unfollow playlists (`user-follow-modify`).
-
-**Where the token is stored:** `~/.segue/spotify.json`, readable only by you (`0600`). It holds
-your Client ID and the login token, never your password. `segue spotify disconnect` deletes
-it. To revoke access completely, also remove Segue under **Manage apps** on your Spotify
-account page.
-
-If the port 8765 is taken, register `http://127.0.0.1:PORT/callback` with another port and pass
-`--port PORT` to `connect`.
+The developer-app login code (`connectors/spotify.py`) is still in the repository for
+Premium users and for reading ISRCs later, but Segue's commands don't use it.

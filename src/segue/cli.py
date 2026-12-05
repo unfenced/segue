@@ -10,7 +10,7 @@ from pathlib import Path
 from . import __version__, actions, analysis, backup, changes, dupes, edits, remote, select
 from .formats import FORMATS, csv_format, detect_format, json_format, m3u_format, read_playlists
 from .model import Playlist, normalize
-from .connectors import qobuz, qobuz_probe, spotify, spotify_probe
+from .connectors import qobuz, qobuz_probe, spotify_web, spotify_web_probe
 from .connectors.common import SecretFile
 from .ops import DeletePlaylist
 from .store import Store, default_db_path
@@ -196,11 +196,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("spotify", help="connect to Spotify (see docs/spotify.md)")
     spotify_sub = p.add_subparsers(dest="spotify_command", required=True)
-    s = spotify_sub.add_parser("connect", help="log in to Spotify with your own developer app")
-    s.add_argument("--client-id", help="your app's Client ID (default: the one used last time)")
-    s.add_argument("--port", type=int, default=spotify.DEFAULT_PORT,
-                   help=f"port of the redirect URI http://127.0.0.1:PORT/callback (default {spotify.DEFAULT_PORT})")
-    s.add_argument("--no-browser", action="store_true", help="print the login link instead of opening it")
+    s = spotify_sub.add_parser("connect", help="sign in with the sp_dc cookie from open.spotify.com")
+    s.add_argument("--file", type=Path, help="read the cookie from a file instead of pasting it")
     s.set_defaults(func=cmd_spotify_connect)
     s = spotify_sub.add_parser("status", help="show whether Segue is connected to Spotify")
     s.set_defaults(func=cmd_spotify_status)
@@ -225,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--yes", action="store_true", help="run the change tests without asking")
     q.set_defaults(func=cmd_qobuz_probe)
 
-    s = spotify_sub.add_parser("probe", help="test what your Spotify app may read and change")
+    s = spotify_sub.add_parser("probe", help="test what Segue can read and change on Spotify")
     s.add_argument("--read-only", action="store_true", help="skip the tests that change playlists")
     s.add_argument("--yes", action="store_true", help="run the change tests without asking")
     s.set_defaults(func=cmd_spotify_probe)
@@ -249,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_commit)
 
     p = sub.add_parser("pull", help="read your library from a service into Segue")
-    p.add_argument("service", choices=["qobuz"])
+    p.add_argument("service", choices=["qobuz", "spotify"])
     p.set_defaults(func=cmd_pull)
 
     p = sub.add_parser("discard", help="throw away all staged changes")
@@ -285,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         with Store(db_path) as store:
             args.db_path = db_path
             return args.func(store, args) or 0
-    except (ValueError, KeyError, OSError, changes.ChangeError, spotify.SpotifyError, qobuz.QobuzError,
+    except (ValueError, KeyError, OSError, changes.ChangeError, spotify_web.SpotifyWebError, qobuz.QobuzError,
             remote.RemoteError) as e:
         print(f"segue: {e.args[0] if isinstance(e, KeyError) else e}", file=sys.stderr)
         return 1
@@ -615,54 +612,54 @@ def _confirm_probe_writes(args, test_name: str) -> bool:
 
 # Spotify
 
-def _spotify_tokens(args) -> spotify.TokenStore:
-    return spotify.TokenStore(Path(args.db_path).parent / "spotify.json")
+def _spotify_session(args) -> SecretFile:
+    return SecretFile(Path(args.db_path).parent / "spotify_web.json")
 
 
 def cmd_spotify_connect(store: Store, args) -> int:
-    tokens = _spotify_tokens(args)
-    client_id = args.client_id or (tokens.load() or {}).get("client_id")
-    if not client_id:
-        raise ValueError("pass --client-id (from your app's settings on developer.spotify.com; see docs/spotify.md)")
-    import webbrowser
-
-    me = spotify.connect(tokens, client_id, args.port, None if args.no_browser else webbrowser.open)
-    print(f"connected to Spotify as {me.get('display_name') or me['id']}. "
-          f"The login is stored in {tokens.path} (only you can read it).")
-    print("next: segue spotify probe")
+    if args.file:
+        raw = args.file.read_text(encoding="utf-8")
+    elif not sys.stdin.isatty():
+        raw = sys.stdin.read()
+    else:
+        print("In your browser, open open.spotify.com and sign in. Open the developer tools, go to\n"
+              "Storage (Zen, Firefox) or Application (Chrome) → Cookies → https://open.spotify.com,\n"
+              "and copy the value of the cookie named sp_dc. Paste it here and press Enter.")
+        raw = input()
+    session = {"sp_dc": spotify_web.parse_cookie(raw)}
+    me = spotify_web.SpotifyWebClient(session).me()
+    _spotify_session(args).save(session)
+    print(f"connected to Spotify as {me.get('name') or me['username']}. "
+          f"The cookie is stored in {_spotify_session(args).path} (only you can read it).")
+    print("next: segue spotify probe   then: segue pull spotify")
     return 0
 
 
 def cmd_spotify_status(store: Store, args) -> int:
-    tokens = _spotify_tokens(args)
-    data = tokens.load()
-    if not data:
-        print("not connected. See docs/spotify.md, then run: segue spotify connect --client-id ID")
+    if not _spotify_session(args).load():
+        print("not connected. See docs/spotify.md, then run: segue spotify connect")
         return 0
-    me = spotify.SpotifyClient(tokens).me()
-    print(f"connected as {me.get('display_name') or me['id']} with app {data['client_id']}")
-    granted = set((data.get("scope") or "").split())
-    missing = [s for s in spotify.SCOPES if s not in granted]
-    if missing:
-        print(f"missing permissions: {', '.join(missing)}. Run: segue spotify connect")
+    me = spotify_web.SpotifyWebClient(_spotify_session(args)).me()
+    print(f"connected to Spotify as {me.get('name') or me['username']}")
+    pulled = remote.last_pull(store, "spotify")
+    print(f"last pull: {pulled[:16].replace('T', ' ')}" if pulled else "not pulled yet: segue pull spotify")
     return 0
 
 
 def cmd_spotify_disconnect(store: Store, args) -> int:
-    if _spotify_tokens(args).clear():
-        print("deleted the stored Spotify login. To revoke it completely, remove the app under "
-              "'Manage apps' on your Spotify account page.")
+    if _spotify_session(args).clear():
+        print("deleted the stored Spotify cookie. Signing out of open.spotify.com ends the session itself.")
     else:
         print("not connected")
     return 0
 
 
 def cmd_spotify_probe(store: Store, args) -> int:
-    client = spotify.SpotifyClient(_spotify_tokens(args))
-    write = _confirm_probe_writes(args, spotify_probe.TEST_NAME)
+    client = spotify_web.SpotifyWebClient(_spotify_session(args))
+    write = _confirm_probe_writes(args, spotify_web_probe.TEST_NAME)
     marks = {"ok": "✓", "no": "✗", "skipped": "–", "error": "!"}
-    checks = spotify_probe.probe(client, write, report=lambda c: print(f"{marks[c.result]} {c.name}: {c.detail}"))
-    print(spotify_probe.summary(checks))
+    checks = spotify_web_probe.probe(client, write, report=lambda c: print(f"{marks[c.result]} {c.name}: {c.detail}"))
+    print(spotify_web_probe.summary(checks))
     return 1 if any(c.result == "error" for c in checks) else 0
 
 
@@ -805,6 +802,9 @@ def _services(args) -> dict:
     session = SecretFile(Path(args.db_path).parent / "qobuz.json")
     if session.load():
         found["qobuz"] = qobuz.QobuzService(qobuz.QobuzClient(session))
+    session = _spotify_session(args)
+    if session.load():
+        found["spotify"] = spotify_web.SpotifyWebService(spotify_web.SpotifyWebClient(session))
     return found
 
 

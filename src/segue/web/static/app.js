@@ -498,55 +498,99 @@ async function viewChanges() {
 
 // Services
 
+const SERVICE_NAMES = { qobuz: "Qobuz", spotify: "Spotify" };
+
 async function viewConnect() {
-  const q = state.services.qobuz;
-  const card = h("div", { class: "card" });
-  if (q.connected) {
-    const results = h("div");
-    const probe = async write => {
-      if (write) {
-        const ok = await dialog("Test changes on Qobuz?", h("p", {}, "This makes a private playlist “Segue test (safe to delete)”, tries adding, moving, removing and renaming tracks in it, and deletes it again."),
-          [{ label: "Cancel", value: false }, { label: "Run the test", class: "primary", value: true }]);
-        if (!ok) return;
-      }
-      try {
-        const r = await busy(write ? "Testing changes on a temporary playlist…" : "Testing reading…", () => api("qobuz/probe", { write }));
-        results.replaceChildren(h("ul", { class: "checks" }, r.checks.map(c => h("li", { class: c.result }, h("strong", {}, c.name + ": "), c.detail))), h("p", {}, r.summary));
-      } catch (e) { toast(e.message, "error"); }
-    };
-    const pull = async () => {
-      try {
-        const r = await busy("Reading your Qobuz library… with a few hundred playlists this takes a minute or two.", () => api("pull", { service: "qobuz" }));
-        toast(`Read from Qobuz: ${r.added} added, ${r.updated} updated, ${r.removed} removed, ${r.unchanged} unchanged.`, "ok");
-        library = null; refresh();
-      } catch (e) { toast(e.message, "error"); }
-    };
-    const disconnect = async () => {
-      const ok = await dialog("Disconnect Qobuz?", h("p", {}, "Segue deletes the stored session. Your library in Segue and on Qobuz stays as it is."),
-        [{ label: "Cancel", value: false }, { label: "Disconnect", class: "danger solid", value: true }]);
-      if (ok) { await api("qobuz/disconnect", {}); toast("Disconnected Qobuz."); refresh(); }
-    };
-    card.append(h("h2", {}, "Qobuz ", h("span", { class: "tag accent" }, "connected")),
-      h("p", { class: "muted" }, "Last read: " + when(q.last_pull)),
-      h("div", { class: "row" },
-        h("button", { class: "primary", onclick: pull }, q.last_pull ? "Read my library again" : "Read my library"),
-        h("button", { onclick: () => probe(false) }, "Test reading"),
-        h("button", { onclick: () => probe(true) }, "Test changes"),
-        h("span", { class: "spacer" }),
-        h("button", { class: "ghost danger", onclick: disconnect }, "Disconnect")),
-      results);
-  } else {
-    card.append(...connectQobuz());
-  }
   return h("div", {},
-    h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Services"), h("p", { class: "muted" }, "Where your playlists live."))),
-    card,
-    h("div", { class: "card" }, h("h2", {}, "Spotify ", h("span", { class: "tag" }, "coming next")),
-      h("p", { class: "muted" }, "Signing in with the Spotify web player, without Premium or a developer account.")));
+    h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Services"),
+      h("p", { class: "muted" }, "Where your playlists live. Both sign in through your web player, so no extra accounts are needed."))),
+    serviceCard("qobuz"), serviceCard("spotify"));
+}
+
+function serviceCard(key) {
+  const name = SERVICE_NAMES[key];
+  const s = state.services[key];
+  const card = h("div", { class: "card" });
+  if (!s.connected) {
+    card.append(...(key === "qobuz" ? connectQobuz() : connectSpotify()));
+    return card;
+  }
+  const results = h("div");
+  const probe = async write => {
+    if (write) {
+      const ok = await dialog(`Test changes on ${name}?`, h("p", {}, "This makes a playlist “Segue test (safe to delete)”, tries adding, moving, removing and renaming tracks in it, and deletes it again."),
+        [{ label: "Cancel", value: false }, { label: "Run the test", class: "primary", value: true }]);
+      if (!ok) return;
+    }
+    try {
+      const r = await busy(write ? "Testing changes on a temporary playlist…" : "Testing reading…", () => api(`${key}/probe`, { write }));
+      results.replaceChildren(h("ul", { class: "checks" }, r.checks.map(c => h("li", { class: c.result }, h("strong", {}, c.name + ": "), c.detail))), h("p", {}, r.summary));
+    } catch (e) { toast(e.message, "error"); }
+  };
+  const pull = async () => {
+    try {
+      const r = await busy(`Reading your ${name} library… with a few hundred playlists this takes a minute or two.`, () => api("pull", { service: key }));
+      toast(`Read from ${name}: ${r.added} added, ${r.updated} updated, ${r.removed} removed, ${r.unchanged} unchanged.`, "ok");
+      library = null; refresh();
+    } catch (e) { toast(e.message, "error"); }
+  };
+  const disconnect = async () => {
+    const ok = await dialog(`Disconnect ${name}?`, h("p", {}, `Segue deletes the stored session. Your library in Segue and on ${name} stays as it is.`),
+      [{ label: "Cancel", value: false }, { label: "Disconnect", class: "danger solid", value: true }]);
+    if (ok) { await api(`${key}/disconnect`, {}); toast(`Disconnected ${name}.`); refresh(); }
+  };
+  card.append(h("h2", {}, name + " ", h("span", { class: "tag accent" }, "connected")),
+    h("p", { class: "muted" }, "Last read: " + when(s.last_pull)),
+    h("div", { class: "row" },
+      h("button", { class: "primary", onclick: pull }, s.last_pull ? "Read my library again" : "Read my library"),
+      h("button", { onclick: () => probe(false) }, "Test reading"),
+      h("button", { onclick: () => probe(true) }, "Test changes"),
+      h("span", { class: "spacer" }),
+      h("button", { class: "ghost danger", onclick: disconnect }, "Disconnect")),
+    results);
+  return card;
+}
+
+function connectForm(service, placeholder, busyText) {
+  const box = h("textarea", { placeholder, spellcheck: "false" });
+  const connect = async () => {
+    try {
+      const r = await busy(busyText, () => api(`${service}/connect`, { raw: box.value }));
+      box.value = "";
+      toast(`Connected to ${SERVICE_NAMES[service]} as ${r.name}.`, "ok");
+      refresh();
+    } catch (e) { toast(e.message, "error"); }
+  };
+  return [box, h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "primary", onclick: connect }, "Connect"),
+    h("span", { class: "muted small" }, "This is unofficial: it can stop working when the service changes its web player."))];
+}
+
+function connectSpotify() {
+  const where = {
+    zen: "the Storage tab → Cookies → https://open.spotify.com",
+    chrome: "the Application tab → Cookies → https://open.spotify.com",
+    safari: "the Storage tab → Cookies → open.spotify.com (first turn on Safari → Settings → Advanced → Show features for web developers)",
+  };
+  const tip = h("strong");
+  const pick = h("select", { onchange: e => tip.textContent = where[e.target.value] },
+    [["zen", "Zen or Firefox"], ["chrome", "Chrome, Edge, Brave"], ["safari", "Safari"]].map(([k, l]) => h("option", { value: k }, l)));
+  tip.textContent = where.zen;
+  return [
+    h("h2", {}, "Connect Spotify"),
+    h("p", {}, "Works with a free account: Segue uses your signed-in Spotify web player through its login cookie, “sp_dc”. Segue never sees your password."),
+    h("div", { class: "row" }, h("span", {}, "Your browser:"), pick),
+    h("ol", { class: "steps" },
+      h("li", {}, "Open ", h("a", { href: "https://open.spotify.com", target: "_blank", rel: "noopener" }, "open.spotify.com"), " in a new tab and sign in."),
+      h("li", {}, "Press ", h("kbd", {}, "Cmd"), " ", h("kbd", {}, "Option"), " ", h("kbd", {}, "I"), " to open the developer tools."),
+      h("li", {}, "Go to ", tip, "."),
+      h("li", {}, "Find the cookie named ", h("kbd", {}, "sp_dc"), ", double-click its value and copy it."),
+      h("li", {}, "Paste it below and click Connect.")),
+    h("div", { class: "notice warn" }, "The cookie works as a login for about a year. Segue keeps it in a file only you can read; signing out of open.spotify.com ends it."),
+    ...connectForm("spotify", "Paste the sp_dc value here", "Checking the cookie with Spotify…"),
+  ];
 }
 
 function connectQobuz() {
-  const box = h("textarea", { placeholder: "Paste the copied request here", spellcheck: "false" });
   const browsers = {
     zen: ["Zen or Firefox", "Right-click a line → Copy Value → Copy as cURL (choose POSIX if asked)."],
     chrome: ["Chrome, Edge, Brave", "Right-click a line → Copy → Copy as cURL (bash)."],
@@ -556,14 +600,6 @@ function connectQobuz() {
   const pick = h("select", { onchange: e => tip.textContent = browsers[e.target.value][1] },
     Object.entries(browsers).map(([k, [l]]) => h("option", { value: k }, l)));
   tip.textContent = browsers.zen[1];
-  const connect = async () => {
-    try {
-      const r = await busy("Checking the session with Qobuz…", () => api("qobuz/connect", { raw: box.value }));
-      box.value = "";
-      toast(`Connected to Qobuz as ${r.name}.`, "ok");
-      refresh();
-    } catch (e) { toast(e.message, "error"); }
-  };
   return [
     h("h2", {}, "Connect Qobuz"),
     h("p", {}, "Qobuz has no public sign-in for apps like Segue, so it uses your signed-in web player instead. You copy one request from the browser; Segue keeps only the two values it needs and throws the rest away."),
@@ -574,9 +610,7 @@ function connectQobuz() {
       h("li", {}, "Type ", h("kbd", {}, "api.json"), " in its filter box, then open one of your playlists in Qobuz so lines appear."),
       h("li", {}, tip),
       h("li", {}, "Paste it below and click Connect.")),
-    box,
-    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "primary", onclick: connect }, "Connect"),
-      h("span", { class: "muted small" }, "This is unofficial: it can stop working when Qobuz changes its web player.")),
+    ...connectForm("qobuz", "Paste the copied request here", "Checking the session with Qobuz…"),
   ];
 }
 
@@ -613,7 +647,7 @@ async function viewSettings() {
       h("p", { class: "muted" }, "Playlists made by merging into a new one, splitting or copying are created on these services. Changes to existing playlists always go back where they came from."),
       s.choices.destinations.map(d => h("label", { class: "check" }, h("input", { type: "checkbox", checked: dest.has(d),
         onchange: e => { e.target.checked ? dest.add(d) : dest.delete(d); save("destinations", [...dest]); } }), capital(d),
-        d === "spotify" ? h("span", { class: "tag" }, "not connected yet") : null))),
+        !state.services[d].connected ? h("span", { class: "tag" }, "not connected") : null))),
     h("div", { class: "card" }, h("h2", {}, "Undo in auto mode"),
       h("div", { class: "row" }, "Keep the last", h("input", { type: "number", min: 0, value: s.undo_limit, style: "width:80px",
         onchange: e => save("undo_limit", e.target.value) }), "changes undoable")),

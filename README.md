@@ -46,10 +46,10 @@ Steps 1–4 are done (see the build order below):
 organizing back by editing playlists in place. Setup: **[docs/qobuz.md](docs/qobuz.md)**. It's
 tested against a simulated Qobuz; run `segue qobuz probe` to check it on your account.
 
-**Spotify:** next up is the web player's session cookie, the way SongMirror does it, so no
-Premium or developer app is needed. Until then: `segue spotify connect` works with your own
-developer app (which needs Premium; see [docs/spotify.md](docs/spotify.md)), and you can import
-[Exportify](https://exportify.net) CSVs.
+**Spotify works the same way**, with a free account: connect with the `sp_dc` cookie from
+open.spotify.com, then read and commit like Qobuz. Setup: **[docs/spotify.md](docs/spotify.md)**.
+It's tested against a simulated Spotify web player; run `segue spotify probe` to check it on
+your account.
 
 ```bash
 uv run segue setup                              # what counts as a duplicate, safe or auto mode
@@ -86,6 +86,9 @@ uv run segue find "hey jude"                    # which playlists contain it, at
 uv run segue find --overlaps                    # playlists that are copies or subsets of others
 uv run segue find --liked-only                  # liked songs in no other playlist
 
+uv run segue spotify connect                    # paste the sp_dc cookie from open.spotify.com
+uv run segue spotify probe
+uv run segue pull spotify
 uv run segue qobuz connect                      # paste a request copied from play.qobuz.com
 uv run segue qobuz probe                        # what works on your account
 uv run segue pull qobuz                         # your Qobuz library into Segue
@@ -186,7 +189,7 @@ Every connector declares **how** it connects and **what** the connection allows:
 
 | Service | Best path | Fallback | Watch out for |
 |---|---|---|---|
-| Spotify | OAuth (authorization code + PKCE) with your own developer app; see **[docs/spotify.md](docs/spotify.md)** | `sp_dc` web-player cookie, only if the official API falls short | Since Feb 2026: up to 5 users, the app owner needs Premium, and the playlist endpoints moved to `/playlists/{id}/items` and `/me/playlists`. The old ones are gone, which likely explains the `403`s SongMirror saw. Tracks of playlists you only *follow* can't be read. Playlist reads include ISRCs |
+| Spotify | ✅ Web player session (`sp_dc` cookie); see **[docs/spotify.md](docs/spotify.md)** | OAuth with your own developer app (needs Premium; not used by the commands) | Since Feb 2026: up to 5 users, the app owner needs Premium, and the playlist endpoints moved to `/playlists/{id}/items` and `/me/playlists`. The old ones are gone, which likely explains the `403`s SongMirror saw. Tracks of playlists you only *follow* can't be read. Playlist reads include ISRCs |
 | TIDAL | Official OAuth 2.1 + PKCE; anyone can create an app | — | Keep scopes minimal; test every playlist operation |
 | YouTube Music | Google OAuth **device flow** ("TVs and Limited Input" client) via `ytmusicapi` | Browser cookie headers | Unofficial API; can break |
 | Apple Music | MusicKit JS authorization (needs a paid Apple Developer account for the developer token) | Paste the web player's bearer + `media-user-token` | No subscription means catalog-only access |
@@ -237,10 +240,10 @@ Organizing comes first; transfers and sync come after.
    songs in the model.
 4. ✅ **Organizing tools** on the local library: merge by name, bulk delete and rename by filter,
    sort, split, clone, find, and the "Needs a look" list.
-5. **Connectors** (in progress): ✅ **Qobuz**: connect, probe, pull, commit in place, conflict
-   checks, a backup before the first write after a pull, and destinations for new playlists.
-   ✅ Spotify login with a developer app and its probe. Next: **Spotify through the web player's
-   session cookie** (no Premium needed), with the same pull and commit.
+5. ✅ **Connectors**: **Qobuz** and **Spotify**, both through the web player's session:
+   connect, probe, pull, commit in place, conflict checks, a backup before the first write
+   after a pull, and destinations for new playlists. Editing in place is shared
+   (`connectors/entries.py`).
 6. ✅ **Local web interface** (`segue ui`, or double-click `Segue.command`): library, playlist
    pages, Needs a look, changes and undo, services and settings. It listens on 127.0.0.1 only,
    and every request needs a token that only the page Segue served carries.
@@ -267,7 +270,11 @@ Several ideas here come from its design and research. Credit for them goes to So
 - modelling Liked songs as one collection with a single internal key, translated per service;
 - sync guards: capped removals, skipping a pass after a suspiciously short read, and never
   deleting a track just because it has no match;
-- signing in to Qobuz with the web player's session, and most of the Qobuz endpoints.
+- signing in to Qobuz and Spotify with the web players' sessions, most of the Qobuz
+  endpoints, and the Spotify web player calls and their self-healing query hashes.
+
+Spotify's one-time-code sign-in scheme comes from
+[SpotifyScraper](https://github.com/AliAkhtari78/SpotifyScraper) (MIT).
 
 The Qobuz connector also draws on [Music Assistant](https://github.com/music-assistant/server)
 (Apache-2.0), [qobuzify](https://github.com/matthewprince/qobuzify) (MIT) and
