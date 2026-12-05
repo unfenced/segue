@@ -15,7 +15,11 @@ Needs [uv](https://docs.astral.sh/uv/). From a terminal, the same thing is `uv r
 
 In the interface:
 
-- **Library:** search and filter your playlists, tick some, and choose Merge, Remove
+- **Songs:** every song in your library once, with an icon for each service it's on (S for
+  Spotify, Q for Qobuz; click one to open the song there). **Match songs** finds which songs
+  are the same across services and looks up Spotify-only songs in the Qobuz catalogue; doubtful
+  matches wait for you under "Check possible matches".
+- **Playlists:** search and filter your playlists, tick some, and choose Merge, Remove
   duplicates, Rename, Copy or Delete. "Merge all same-named playlists" does the big cleanup in
   one go. Click a playlist to see its tracks, sort, shuffle, split or remove tracks.
 - **Needs a look:** what's worth tidying, with a Fix button on each item.
@@ -247,8 +251,13 @@ Organizing comes first; transfers and sync come after.
 6. ✅ **Local web interface** (`segue ui`, or double-click `Segue.command`): library, playlist
    pages, Needs a look, changes and undo, services and settings. It listens on 127.0.0.1 only,
    and every request needs a token that only the page Segue served carries.
-7. Second connector, cross-service matching, and transfers, including Liked songs.
-8. Sync rules.
+7. Cross-service matching ✅ (`segue match`, or Songs → Match songs): Spotify ISRCs from the web
+   player, songs with the same ISRC merged into one, a Qobuz catalogue search for the rest, and a
+   review list for doubtful matches. Next: linked playlists (one playlist across services) and
+   adding what's missing on Qobuz; a Spotify catalogue search for Qobuz-only songs.
+8. Your music files (MP3, FLAC, …) and a player: local files first, then Qobuz. When a song is
+   on several services, it plays from the one your account can play (Qobuz for you).
+9. Sync rules.
 
 ## Prior art and credits
 

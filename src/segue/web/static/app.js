@@ -122,7 +122,7 @@ async function applyWithBackup(fn, busyText = "Working…", prefix = "") {
     return null;
   }
   report(result, prefix);
-  library = null;
+  library = null; songs = null;
   await refresh();
   return result;
 }
@@ -164,7 +164,7 @@ document.getElementById("redo").onclick = () => applyWithBackup(b => api("redo",
 
 // ---------- views ----------
 
-const views = { library: viewLibrary, playlist: viewPlaylist, look: viewLook, changes: viewChanges,
+const views = { library: viewLibrary, playlist: viewPlaylist, songs: viewSongs, look: viewLook, changes: viewChanges,
                 connect: viewConnect, settings: viewSettings };
 
 let renderSeq = 0;
@@ -357,6 +357,7 @@ async function viewPlaylist(id) {
         "aria-label": "Select " + t.title, onchange: e => { e.target.checked ? ticked.add(t.position) : ticked.delete(t.position); renderRows(); } })) : null,
       h("td", { class: "num muted" }, t.position),
       h("td", {}, h("div", { class: "name" }, t.title), h("div", { class: "muted small" }, t.artists.join(", "))),
+      h("td", { style: "white-space:nowrap" }, badges(t.refs || {})),
       h("td", { class: "hide-narrow muted" }, t.album || ""),
       h("td", { class: "num muted" }, minutes(t.duration_ms)),
       h("td", { class: "hide-narrow muted small" }, t.added_at ? new Date(t.added_at).toLocaleDateString() : ""))));
@@ -388,7 +389,7 @@ async function viewPlaylist(id) {
     missing ? h("div", { class: "notice warn" }, `${plural(missing, "track")} ${missing === 1 ? "has" : "have"} no match on ${capital(p.service)} yet. ${missing === 1 ? "It stays" : "They stay"} in Segue's copy (greyed out).`) : null,
     p.tracks.length ? h("table", { class: "table" },
       h("thead", {}, h("tr", {}, editable && p.kind !== "liked" ? h("th", { class: "check-cell" }) : null,
-        h("th", { class: "num" }, "#"), h("th", {}, "Title"), h("th", { class: "hide-narrow" }, "Album"),
+        h("th", { class: "num" }, "#"), h("th", {}, "Title"), h("th", {}, "On"), h("th", { class: "hide-narrow" }, "Album"),
         h("th", { class: "num" }, "Length"), h("th", { class: "hide-narrow" }, "Added"))), tbody)
       : h("div", { class: "card empty" }, h("p", {}, "This playlist is empty.")),
     bar);
@@ -438,6 +439,157 @@ async function splitDialog(p) {
     : { id: p.id, by: how, min: Number(min.value), delete_original: del.checked });
 }
 
+// Songs: every song once, with the services it's on
+
+let songs = null;          // GET /api/songs, cached until something changes
+const songFilters = { search: "", chip: "all", sort: "artist", limit: 200 };
+const SERVICE_ORDER = ["spotify", "qobuz", "file"];
+const SERVICE_LETTER = { spotify: "S", qobuz: "Q", file: "F" };
+const SERVICE_LABEL = { spotify: "Spotify", qobuz: "Qobuz", file: "your files" };
+
+function badges(services) {
+  return SERVICE_ORDER.filter(s => services[s]).map(s => {
+    const ref = services[s];
+    const guess = ref.matched_by === "search" || ref.matched_by === "manual";
+    const how = ref.matched_by === "isrc" ? " (matched by recording code)" : guess ? " (matched by title and artist)" : "";
+    return h("a", { class: "svc " + s + (guess ? " guess" : ""), href: ref.url || null, target: "_blank", rel: "noopener",
+      title: `On ${SERVICE_LABEL[s]}${how}`, "aria-label": `On ${SERVICE_LABEL[s]}` }, SERVICE_LETTER[s]);
+  });
+}
+
+async function viewSongs(arg) {
+  if (arg === "check") return viewSuggestions();
+  if (!songs) songs = await api("songs");
+  const job = await api("job");
+  const has = (s, k) => !!s.services[k];
+  const counts = {
+    all: songs.length,
+    both: songs.filter(s => has(s, "spotify") && has(s, "qobuz")).length,
+    spotify: songs.filter(s => has(s, "spotify") && !has(s, "qobuz")).length,
+    qobuz: songs.filter(s => has(s, "qobuz") && !has(s, "spotify")).length,
+    nowhere: songs.filter(s => !has(s, "spotify") && !has(s, "qobuz")).length,
+  };
+  const chips = [["all", "All"], ["both", "On both"], ["spotify", "Only on Spotify"], ["qobuz", "Only on Qobuz"],
+                 ["nowhere", "On neither"]];
+  const matches = s => {
+    const c = songFilters.chip;
+    if (c === "both" && !(has(s, "spotify") && has(s, "qobuz"))) return false;
+    if (c === "spotify" && !(has(s, "spotify") && !has(s, "qobuz"))) return false;
+    if (c === "qobuz" && !(has(s, "qobuz") && !has(s, "spotify"))) return false;
+    if (c === "nowhere" && (has(s, "spotify") || has(s, "qobuz"))) return false;
+    const q = songFilters.search.toLowerCase();
+    return !q || s.title.toLowerCase().includes(q) || s.artists.join(" ").toLowerCase().includes(q)
+      || (s.album || "").toLowerCase().includes(q);
+  };
+  const keyOf = {
+    artist: s => (s.artists[0] || "").toLowerCase() + " " + s.title.toLowerCase(),
+    title: s => s.title.toLowerCase(), album: s => (s.album || "~").toLowerCase(),
+    release: s => s.release || "0", playlists: s => -s.playlists, length: s => s.duration_ms || 0,
+  };
+  const table = h("div");
+  function renderTable() {
+    const shown = songs.filter(matches).sort((a, b) => {
+      const x = keyOf[songFilters.sort](a), y = keyOf[songFilters.sort](b);
+      return songFilters.sort === "release" ? (x < y ? 1 : x > y ? -1 : 0) : (x < y ? -1 : x > y ? 1 : 0);
+    });
+    const page = shown.slice(0, songFilters.limit);
+    table.replaceChildren(
+      h("p", { class: "muted small" }, `${plural(shown.length, "song")}`),
+      h("table", { class: "table" },
+        h("thead", {}, h("tr", {}, h("th", {}, "On"), h("th", {}, "Title"), h("th", { class: "hide-narrow" }, "Album"),
+          h("th", { class: "num hide-narrow" }, "Released"), h("th", { class: "num" }, "Length"), h("th", { class: "num" }, "Playlists"))),
+        h("tbody", {}, page.map(s => h("tr", { class: has(s, "qobuz") || has(s, "spotify") ? "" : "unavailable" },
+          h("td", { style: "white-space:nowrap" }, badges(s.services), s.suggested ? h("span", { class: "tag warn", title: "A possible Qobuz match is waiting for you" }, "?") : null),
+          h("td", {}, h("div", { class: "name" }, s.title, s.liked ? h("span", { class: "tag accent", title: "Liked" }, "♥") : null),
+            h("div", { class: "muted small" }, s.artists.join(", "))),
+          h("td", { class: "hide-narrow muted" }, s.album || ""),
+          h("td", { class: "num muted hide-narrow" }, (s.release || "").slice(0, 4)),
+          h("td", { class: "num muted" }, minutes(s.duration_ms)),
+          h("td", { class: "num muted" }, s.playlists || ""))))),
+      shown.length > page.length ? h("p", {}, h("button", { onclick: () => { songFilters.limit += 500; renderTable(); } },
+        `Show more (${shown.length - page.length} left)`)) : null);
+  }
+  renderTable();
+  const suggestions = songs.filter(s => s.suggested).length;
+  return h("div", {},
+    h("div", { class: "page-head" },
+      h("div", {}, h("h1", {}, "Songs"),
+        h("p", { class: "muted" }, `Every song in your library once, with the services it's on. ${plural(counts.both, "song")} are on both.`)),
+      h("span", { class: "spacer" }),
+      suggestions ? h("a", { class: "button", href: "#/songs/check" }, `Check ${plural(suggestions, "possible match")}`) : null),
+    matchCard(job),
+    h("div", { class: "legend", style: "margin-bottom:10px" },
+      h("span", {}, h("span", { class: "svc spotify" }, "S"), " Spotify"), h("span", {}, h("span", { class: "svc qobuz" }, "Q"), " Qobuz"),
+      h("span", {}, h("span", { class: "svc qobuz guess" }, "Q"), " matched by title and artist"),
+      h("span", {}, "Click a letter to open the song there.")),
+    h("div", { class: "row", style: "margin-bottom:12px" },
+      h("input", { type: "search", placeholder: "Search songs, artists, albums", value: songFilters.search,
+        oninput: e => { songFilters.search = e.target.value; songFilters.limit = 200; renderTable(); } }),
+      h("select", { "aria-label": "Sort", onchange: e => { songFilters.sort = e.target.value; renderTable(); } },
+        [["artist", "Artist"], ["title", "Title"], ["album", "Album"], ["release", "Newest first"],
+         ["playlists", "In most playlists"], ["length", "Length"]].map(([v, l]) => h("option", { value: v, selected: songFilters.sort === v }, "Sort: " + l)))),
+    h("div", { class: "chips", style: "margin-bottom:14px" }, chips.map(([key, label]) =>
+      h("button", { class: "chip" + (songFilters.chip === key ? " on" : ""), onclick: () => { songFilters.chip = key; songFilters.limit = 200; render(); } },
+        `${label} (${counts[key]})`))),
+    table);
+}
+
+function matchCard(job) {
+  const running = job && job.name === "match" && !job.finished;
+  const card = h("div", { class: "card", style: "margin-bottom:14px" });
+  if (running) {
+    const pct = job.total ? Math.round(100 * job.done / job.total) : 0;
+    card.append(h("div", { class: "row" }, h("strong", {}, job.stage), h("span", { class: "muted" }, job.total ? `${job.done} of ${job.total}` : ""),
+      h("span", { class: "spacer" }), h("button", { class: "small", onclick: async () => { await api("job/stop", {}); toast("Stopping after the current song…"); } }, "Stop")),
+      h("div", { class: "progress" }, h("div", { style: `width:${pct}%` })),
+      h("p", { class: "muted small" }, "You can keep using Segue meanwhile. Stopping is safe: the next run continues where this one stopped."));
+    setTimeout(() => { if (location.hash.startsWith("#/songs")) render(); }, 1500);
+    return card;
+  }
+  if (job && job.finished && job.result && !matchCard.reported) {
+    matchCard.reported = true;
+    const r = job.result;
+    toast(`Matching ${r.stopped ? "stopped" : "done"}: ${r.isrcs_found} recording codes, ${r.merged} songs merged, ` +
+      `${r.linked} linked to Qobuz, ${r.suggested} to check, ${r.not_found} not on Qobuz.`, "ok");
+    songs = null;
+  }
+  if (job && job.error) card.append(h("div", { class: "notice danger" }, "The last run stopped with an error: " + job.error));
+  card.append(h("div", { class: "row" },
+    h("div", { style: "flex:1;min-width:240px" }, h("strong", {}, "Match songs across services"),
+      h("p", { class: "muted small", style: "margin:4px 0 0" }, "Finds which songs are the same on Spotify and Qobuz, and looks up Spotify-only songs in the Qobuz catalogue. The first run takes a while; later runs only check new songs.")),
+    h("button", { class: "primary", onclick: async () => {
+      try { await api("match", {}); matchCard.reported = false; render(); } catch (e) { toast(e.message, "error"); }
+    } }, "Match songs")));
+  return card;
+}
+
+async function viewSuggestions() {
+  const list = await api("matches/suggestions");
+  const head = h("div", { class: "page-head" }, h("div", {},
+    h("p", {}, h("a", { href: "#/songs" }, "← Songs")), h("h1", {}, "Check possible matches"),
+    h("p", { class: "muted" }, "Segue found these on Qobuz but isn't sure they're the same recording. Is it the same song?")));
+  if (!list.length) return h("div", {}, head, h("div", { class: "card empty" }, h("p", {}, "Nothing to check.")));
+  const decide = async (s, accept, row) => {
+    try {
+      await api("matches/decide", { track_id: s.track_id, service: s.service, accept });
+      row.remove(); songs = null;
+    } catch (e) { toast(e.message, "error"); }
+  };
+  return h("div", {}, head, list.map(s => {
+    const row = h("div", { class: "card" });
+    row.append(
+      h("div", { class: "compare" },
+        h("div", {}, h("div", { class: "muted small" }, "In your library"), h("strong", {}, s.title),
+          h("div", {}, s.artists.join(", ")), h("div", { class: "muted small" }, [s.album, minutes(s.duration_ms)].filter(Boolean).join(" · "))),
+        h("div", {}, h("div", { class: "muted small" }, `On ${SERVICE_LABEL[s.service]} (${Math.round(s.score * 100)}% alike)`), h("strong", {}, s.candidate.title),
+          h("div", {}, s.candidate.artists.join(", ")), h("div", { class: "muted small" }, [s.candidate.album, minutes(s.candidate.duration_ms)].filter(Boolean).join(" · ")))),
+      h("div", { class: "row", style: "margin-top:10px" },
+        h("button", { class: "primary", onclick: () => decide(s, true, row) }, "Same song"),
+        h("button", { onclick: () => decide(s, false, row) }, "Different")));
+    return row;
+  }));
+}
+
 // Needs a look
 
 async function viewLook() {
@@ -470,7 +622,7 @@ async function viewChanges() {
   const discard = async () => {
     const ok = await dialog("Throw away all staged changes?", h("p", {}, "Everything you've staged is undone. Nothing on Qobuz changes."),
       [{ label: "Cancel", value: false }, { label: "Discard all", class: "danger solid", value: true }]);
-    if (ok) { await api("discard", {}); toast("Discarded the staged changes.", "ok"); library = null; refresh(); }
+    if (ok) { await api("discard", {}); toast("Discarded the staged changes.", "ok"); library = null; songs = null; refresh(); }
   };
   return h("div", {},
     h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Changes"),
@@ -531,7 +683,7 @@ function serviceCard(key) {
     try {
       const r = await busy(`Reading your ${name} library… with a few hundred playlists this takes a minute or two.`, () => api("pull", { service: key }));
       toast(`Read from ${name}: ${r.added} added, ${r.updated} updated, ${r.removed} removed, ${r.unchanged} unchanged.`, "ok");
-      library = null; refresh();
+      library = null; songs = null; refresh();
     } catch (e) { toast(e.message, "error"); }
   };
   const disconnect = async () => {

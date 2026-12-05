@@ -16,7 +16,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .. import __version__, actions, analysis, backup, changes, dupes, remote, select
+from .. import __version__, actions, analysis, backup, changes, dupes, matching, remote, select
 from ..changes import ChangeError
 from ..connectors import qobuz, qobuz_probe, spotify_web, spotify_web_probe
 from ..connectors.common import SecretFile
@@ -38,6 +38,8 @@ class App:
         self.db_path = Path(db_path)
         self.lock = threading.Lock()
         self._services = services  # for tests: a function returning {name: service}
+        self.job: dict | None = None  # the background job (matching), for progress
+        self._stop = threading.Event()
 
     # Plumbing
 
@@ -126,6 +128,15 @@ class App:
         playlist = store.get_playlist(pid)
         state = store.playlist_state(pid)
         service = playlist.source.service if playlist.source else None
+        refs: dict[int, dict] = {}
+        ids = list({e.track_id for e in state.entries})
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            for row in store.db.execute(
+                f"SELECT track_id, service, url, matched_by FROM track_refs WHERE track_id IN ({','.join('?' * len(chunk))})",
+                chunk):
+                refs.setdefault(row["track_id"], {}).setdefault(
+                    row["service"], {"url": row["url"], "matched_by": row["matched_by"]})
         tracks = []
         for position, (entry, stored) in enumerate(zip(playlist.entries, state.entries), start=1):
             t = entry.track
@@ -133,6 +144,7 @@ class App:
                 "position": position, "title": t.title, "artists": t.artists, "album": t.album,
                 "duration_ms": t.duration_ms, "added_at": entry.added_at, "release_date": t.release_date,
                 "services": list(dict.fromkeys(r.service for r in t.refs)),
+                "refs": refs.get(stored.track_id, {}),
                 "on_service": service is None or service == "file" or t.ref(service) is not None,
             })
         return {"id": pid, "name": playlist.name, "kind": playlist.kind, "description": playlist.description,
@@ -208,6 +220,71 @@ class App:
 
     def post_backup(self, store: Store, query, body):
         return {"files": [str(p) for p in backup.write_backup(store, self.backup_folder)]}
+
+    # Songs and matching
+
+    def get_songs(self, store: Store, query, body):
+        refs: dict[int, dict] = {}
+        for row in store.db.execute("SELECT track_id, service, service_id, url, matched_by, score FROM track_refs"):
+            refs.setdefault(row["track_id"], {}).setdefault(row["service"], {
+                "id": row["service_id"], "url": row["url"], "matched_by": row["matched_by"], "score": row["score"]})
+        counts = dict(store.db.execute(
+            "SELECT e.track_id, COUNT(DISTINCT e.playlist_id) FROM playlist_entries e JOIN playlists p"
+            " ON p.id = e.playlist_id WHERE p.kind != 'liked' GROUP BY e.track_id").fetchall())
+        liked = {row[0] for row in store.db.execute(
+            "SELECT DISTINCT e.track_id FROM playlist_entries e JOIN playlists p ON p.id = e.playlist_id"
+            " WHERE p.kind = 'liked'")}
+        suggested = {row[0] for row in store.db.execute("SELECT track_id FROM match_suggestions")}
+        songs = []
+        for row in store.db.execute("SELECT id, title, artists, album, duration_ms, release_date FROM tracks"):
+            services = {k: v for k, v in refs.get(row["id"], {}).items() if k in SERVICES or k == "file"}
+            if not services and row["id"] not in counts and row["id"] not in liked:
+                continue  # left over from deleted playlists
+            songs.append({"id": row["id"], "title": row["title"], "artists": json.loads(row["artists"]),
+                          "album": row["album"], "duration_ms": row["duration_ms"], "release": row["release_date"],
+                          "services": services, "playlists": counts.get(row["id"], 0),
+                          "liked": row["id"] in liked, "suggested": row["id"] in suggested})
+        return songs
+
+    def get_matches_suggestions(self, store: Store, query, body):
+        return matching.suggestions(store)
+
+    def post_matches_decide(self, store: Store, query, body):
+        matching.decide(store, int(body["track_id"]), body["service"], bool(body["accept"]))
+        return {"ok": True}
+
+    def post_match(self, store: Store, query, body):
+        if self.job and not self.job["finished"]:
+            raise ValueError("matching is already running")
+        services = self.services()
+        if not services:
+            raise ValueError("connect Spotify or Qobuz first")
+        job = {"name": "match", "stage": "Starting", "done": 0, "total": 0,
+               "finished": False, "error": None, "result": None}
+        self.job = job
+        self._stop.clear()
+
+        def progress(stage: str, done: int, total: int) -> None:
+            job.update(stage=stage, done=done, total=total)
+
+        def work() -> None:
+            try:
+                with Store(self.db_path) as job_store:
+                    job["result"] = matching.run(job_store, services, progress, self._stop.is_set).__dict__
+            except Exception as e:  # report it in the interface rather than lose it
+                job["error"] = str(e)
+            finally:
+                job["finished"] = True
+
+        threading.Thread(target=work, name="segue-match", daemon=True).start()
+        return job
+
+    def get_job(self, store: Store, query, body):
+        return self.job or {}
+
+    def post_job_stop(self, store: Store, query, body):
+        self._stop.set()
+        return {"stopping": True}
 
     # Settings
 

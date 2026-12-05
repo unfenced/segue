@@ -208,6 +208,18 @@ meantime (for example, edited on your phone), it shows the conflict instead of o
   like SongMirror, so no Premium or developer app is needed. This is unofficial, and the docs say
   so.
 
+## One library across services (decided December 2026)
+
+- **Every song once.** Songs are matched across services by ISRC, then by title, artist and
+  length; doubtful matches are shown for the user to decide. Each song shows an icon per service
+  it's on, and stays in the library (greyed out) even where no service has it.
+- **Linked playlists.** Same-named playlists on different services can be shown as one, with
+  per-song icons, and missing songs can be added on the other service where it has them.
+- **Playback.** Segue will play your own music files and, unofficially, Qobuz streams; Spotify
+  can't be played outside its own apps on a free account. When a song is on several services,
+  it plays from the one with an active subscription (a setting, defaulting to: your files,
+  then Qobuz, then Spotify).
+
 ## Open questions
 
 1. **Sync while organizing.** Say Spotify *Gym* and *Gym 2* are both synced to TIDAL, and you

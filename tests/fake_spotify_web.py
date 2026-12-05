@@ -36,6 +36,7 @@ class FakeSpotifyWeb:
         self.liked: list[dict] = []
         self.calls: list[tuple[str, str]] = []
         self.fail_ops: set[str] = set()
+        self.isrcs: dict[str, str] = {}
 
     # Setup
 
@@ -178,6 +179,15 @@ class FakeSpotifyWeb:
         return {}
 
     def _spclient(self, method, path, data):
+        if path.startswith("/metadata/4/track/"):
+            gid = int(path.rsplit("/", 1)[1], 16)
+            alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            track_id = ""
+            while gid:
+                gid, r = divmod(gid, 62)
+                track_id = alphabet[r] + track_id
+            isrc = self.isrcs.get(track_id)
+            return self._json({"name": "x", "external_id": [{"type": "isrc", "id": isrc}] if isrc else []})
         if path == "/playlist/v2/playlist" and method == "POST":
             name = data["ops"][0]["updateListAttributes"]["newAttributes"]["values"]["name"]
             pid = f"p{self.next_pl}"

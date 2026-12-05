@@ -16,7 +16,7 @@ from .model import (
     EntryState, Playlist, PlaylistEntry, PlaylistState, ServiceRef, Track, normalize, normalize_isrc,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Two durations further apart than this mean two different recordings.
 DURATION_TOLERANCE_MS = 3000
@@ -41,6 +41,8 @@ CREATE TABLE track_refs (
     service    TEXT NOT NULL,
     service_id TEXT NOT NULL,
     url        TEXT,
+    matched_by TEXT,   -- NULL: the service said so; isrc | search | manual: Segue matched it
+    score      REAL,   -- how sure a search match is, 0..1
     PRIMARY KEY (service, service_id)
 );
 CREATE INDEX track_refs_track ON track_refs(track_id);
@@ -168,7 +170,32 @@ CREATE TABLE remote_state (
 );
 """
 
-_SCHEMA += _LOG_SCHEMA + _REMOTE_SCHEMA
+_MATCH_SCHEMA = """
+-- Lookups Segue has done, so it doesn't repeat them: "isrc" (asked a service for a
+-- track's ISRC) or "<service>" (searched that service's catalogue), with the outcome.
+CREATE TABLE match_checks (
+    track_id   INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    result     TEXT NOT NULL,   -- found | none | review
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (track_id, kind)
+);
+
+-- Possible matches Segue wasn't sure about, for the user to accept or reject.
+CREATE TABLE match_suggestions (
+    track_id   INTEGER NOT NULL,
+    service    TEXT NOT NULL,
+    service_id TEXT NOT NULL,
+    score      REAL NOT NULL,
+    title      TEXT,
+    artists    TEXT,
+    album      TEXT,
+    duration_ms INTEGER,
+    PRIMARY KEY (track_id, service)
+);
+"""
+
+_SCHEMA += _LOG_SCHEMA + _REMOTE_SCHEMA + _MATCH_SCHEMA
 
 # Upgrades from each older schema version to the next.
 _MIGRATIONS = {
@@ -205,6 +232,8 @@ UPDATE settings SET value = 'auto' WHERE key = 'apply_mode' AND value NOT IN ('s
 """ + _BACKUP_SCHEMA,
     4: "ALTER TABLE tracks ADD COLUMN release_date TEXT;",
     5: "ALTER TABLE playlist_entries ADD COLUMN handle TEXT;" + _REMOTE_SCHEMA,
+    6: "ALTER TABLE track_refs ADD COLUMN matched_by TEXT; ALTER TABLE track_refs ADD COLUMN score REAL;"
+       + _MATCH_SCHEMA,
 }
 
 
@@ -231,7 +260,10 @@ class Store:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
+        # A matching job may write while the interface reads; wait for each other's writes.
+        self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        if str(path) != ":memory:":
+            self.db.execute("PRAGMA journal_mode = WAL")  # readers don't wait for a running job's writes
         self.db.row_factory = sqlite3.Row
         self._depth = 0
         self._migrate()
@@ -602,6 +634,100 @@ class Store:
     def remove_remote(self, playlist_id: int, service: str) -> None:
         with self.transaction():
             self.db.execute("DELETE FROM remote_state WHERE playlist_id = ? AND service = ?", (playlist_id, service))
+
+    # Matching songs across services
+
+    def add_ref(self, track_id: int, ref: ServiceRef, matched_by: str | None = None,
+                score: float | None = None) -> int:
+        """Link a library track to a service's track. Returns the track it ended up on.
+
+        If that service track already belongs to another library track, the two are the same
+        recording and get merged; the merged track's ID is returned.
+        """
+        with self.transaction():
+            row = self.db.execute("SELECT track_id FROM track_refs WHERE service = ? AND service_id = ?",
+                                  (ref.service, ref.id)).fetchone()
+            if row and row[0] != track_id:
+                return self.merge_tracks(min(row[0], track_id), max(row[0], track_id))
+            if row is None:
+                self.db.execute(
+                    "INSERT INTO track_refs (track_id, service, service_id, url, matched_by, score) VALUES (?, ?, ?, ?, ?, ?)",
+                    (track_id, ref.service, ref.id, ref.url, matched_by, score))
+        return track_id
+
+    def set_isrc(self, track_id: int, isrc: str) -> int:
+        """Record a track's ISRC; merges it with a library track that already has that ISRC."""
+        isrc = normalize_isrc(isrc)
+        with self.transaction():
+            other = self.db.execute("SELECT id FROM tracks WHERE isrc = ? AND id != ?", (isrc, track_id)).fetchone()
+            if other:
+                return self.merge_tracks(min(other[0], track_id), max(other[0], track_id))
+            self.db.execute("UPDATE tracks SET isrc = COALESCE(isrc, ?) WHERE id = ?", (isrc, track_id))
+        return track_id
+
+    def merge_tracks(self, keep: int, drop: int) -> int:
+        """Make ``drop`` part of ``keep``: one recording, known on more services.
+
+        Everything that points at ``drop`` is moved over, including the change log's snapshots
+        and what each service last had, so undo and commit keep lining up. Returns ``keep``.
+        """
+        if keep == drop:
+            return keep
+        with self.transaction():
+            old = self.db.execute("SELECT * FROM tracks WHERE id = ?", (drop,)).fetchone()
+            if old is None:
+                return keep
+            self.db.execute(
+                "UPDATE tracks SET isrc = COALESCE(isrc, ?), album = COALESCE(album, ?),"
+                " duration_ms = COALESCE(duration_ms, ?), release_date = COALESCE(release_date, ?) WHERE id = ?",
+                (old["isrc"], old["album"], old["duration_ms"], old["release_date"], keep))
+            self.db.execute("UPDATE track_refs SET track_id = ? WHERE track_id = ?", (keep, drop))
+            self.db.execute("UPDATE playlist_entries SET track_id = ? WHERE track_id = ?", (keep, drop))
+            self.db.execute("UPDATE OR IGNORE match_checks SET track_id = ? WHERE track_id = ?", (keep, drop))
+            self.db.execute("DELETE FROM match_checks WHERE track_id = ?", (drop,))
+            self.db.execute("DELETE FROM match_suggestions WHERE track_id IN (?, ?)", (keep, drop))
+            self._rewrite_snapshots(keep, drop)
+            self.db.execute("DELETE FROM tracks WHERE id = ?", (drop,))
+        return keep
+
+    def _rewrite_snapshots(self, keep: int, drop: int) -> None:
+        def fix(text: str | None) -> str | None:
+            if not text or f'"track_id": {drop}' not in text:
+                return text
+            data = json.loads(text)
+            for entry in data.get("entries") or []:
+                if entry.get("track_id") == drop:
+                    entry["track_id"] = keep
+            return json.dumps(data)
+
+        rows = self.db.execute(
+            "SELECT rowid, before, after, op FROM operations WHERE before LIKE ? OR after LIKE ? OR op LIKE ?",
+            (f'%"track_id": {drop}%',) * 3).fetchall()
+        for row in rows:
+            op = row["op"]
+            if f'"track_id": {drop}' in op:
+                data = json.loads(op)
+                for entry in data.get("entries") or (data.get("state") or {}).get("entries") or []:
+                    if entry.get("track_id") == drop:
+                        entry["track_id"] = keep
+                op = json.dumps(data)
+            self.db.execute("UPDATE operations SET before = ?, after = ?, op = ? WHERE rowid = ?",
+                            (fix(row["before"]), fix(row["after"]), op, row["rowid"]))
+        for row in self.db.execute("SELECT rowid, state FROM remote_state WHERE state LIKE ?",
+                                   (f'%"track_id": {drop}%',)).fetchall():
+            self.db.execute("UPDATE remote_state SET state = ? WHERE rowid = ?", (fix(row["state"]), row["rowid"]))
+
+    def checked(self, track_id: int, kind: str) -> str | None:
+        row = self.db.execute("SELECT result FROM match_checks WHERE track_id = ? AND kind = ?",
+                              (track_id, kind)).fetchone()
+        return row[0] if row else None
+
+    def mark_checked(self, track_id: int, kind: str, result: str) -> None:
+        with self.transaction():
+            self.db.execute(
+                "INSERT INTO match_checks (track_id, kind, result, checked_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (track_id, kind) DO UPDATE SET result = excluded.result, checked_at = excluded.checked_at",
+                (track_id, kind, result, _now()))
 
     # Settings
 

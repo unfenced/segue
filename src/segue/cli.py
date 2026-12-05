@@ -203,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(func=cmd_spotify_status)
     s = spotify_sub.add_parser("disconnect", help="delete the stored Spotify login")
     s.set_defaults(func=cmd_spotify_disconnect)
+    p = sub.add_parser("match", help="match songs across your services (Spotify ISRCs, Qobuz search)")
+    p.set_defaults(func=cmd_match)
+
     p = sub.add_parser("ui", help="open Segue's interface in your browser")
     p.add_argument("--port", type=int, default=8790)
     p.add_argument("--no-browser", action="store_true", help="don't open the browser; just print the address")
@@ -523,6 +526,29 @@ def cmd_check(store: Store, args) -> int:
         if finding.fix:
             print(f"  fix: {finding.fix}")
     print("\nUnavailable tracks will show up here once a service is connected.")
+    return 0
+
+
+def cmd_match(store: Store, args) -> int:
+    from . import matching
+
+    services = _services(args)
+    if not services:
+        raise ValueError("connect Spotify or Qobuz first")
+    last = [None]
+
+    def progress(stage: str, done: int, total: int) -> None:
+        if stage != last[0] or done == total or done % 50 == 0:
+            print(f"\r{stage}: {done}/{total}   ", end="" if done < total else "\n", flush=True)
+            last[0] = stage
+
+    try:
+        r = matching.run(store, services, progress)
+    except KeyboardInterrupt:
+        print("\nstopped; run segue match again to continue where it left off")
+        return 1
+    print(f"found {r.isrcs_found} ISRCs, merged {r.merged} songs that were the same, linked {r.linked} to Qobuz, "
+          f"{r.suggested} to check (segue ui → Songs), {r.not_found} not found on Qobuz")
     return 0
 
 

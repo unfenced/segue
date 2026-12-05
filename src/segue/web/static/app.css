@@ -214,3 +214,20 @@ kbd { font: 12px ui-monospace, Menlo, monospace; padding: 1px 5px; border: 1px s
   main { padding: 16px 14px 80px; }
   .hide-narrow { display: none; }
 }
+
+/* Service badges */
+.svc {
+  display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%;
+  font-size: 11px; font-weight: 700; color: #fff; margin-right: 3px; vertical-align: middle;
+}
+.svc.spotify { background: #1db954; }
+.svc.qobuz { background: #2a5bd7; }
+.svc.file { background: #8a5a2b; }
+.svc.guess { outline: 2px dashed var(--warn); outline-offset: 1px; }
+.svc.missing { background: transparent; color: var(--muted); border: 1px dashed var(--line); }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12.5px; }
+.progress { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; margin: 8px 0; }
+.progress > div { height: 100%; background: var(--accent); transition: width .3s; }
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.compare > div { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+@media (max-width: 720px) { .compare { grid-template-columns: 1fr; } }

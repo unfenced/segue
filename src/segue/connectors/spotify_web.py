@@ -69,6 +69,7 @@ OPERATIONS = {
     "addToLibrary": "library_mut", "removeFromLibrary": "library_mut",
 }
 MUTATIONS = {"playlist_mut", "library_mut"}
+BASE62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
 class SpotifyWebError(Exception):
@@ -334,6 +335,17 @@ class SpotifyWebClient:
             if not rows or offset >= int(page.get("totalCount") or 0):
                 return [i for i in items if _track_uri(i).startswith("spotify:track:")]
 
+    def isrc(self, track_id: str) -> str | None:
+        """A track's ISRC, from the web player's track metadata (one request per track)."""
+        gid = 0
+        for ch in track_id:
+            gid = gid * 62 + BASE62.index(ch)
+        data = self.playlist_service("GET", f"/metadata/4/track/{gid:032x}?market=from_token")
+        for ext in data.get("external_id") or []:
+            if isinstance(ext, dict) and str(ext.get("type", "")).lower() == "isrc" and ext.get("id"):
+                return str(ext["id"]).upper()
+        return None
+
     # Changing
 
     def add(self, playlist_id: str, track_ids: list[str]) -> None:
@@ -491,6 +503,9 @@ class SpotifyWebService(EntryService):
 
     def _move(self, remote_id: str, handles: list[str], index: int, before: str | None) -> None:
         self.client.move(remote_id, handles, before)
+
+    def isrc(self, track_id: str) -> str | None:
+        return self.client.isrc(track_id)
 
     def _favorite(self, track_ids: list[str]) -> None:
         self.client.add_to_library([f"spotify:track:{t}" for t in track_ids])

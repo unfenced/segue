@@ -167,6 +167,10 @@ class QobuzClient:
     def favorites(self) -> list[dict]:
         return self._paged("favorite/getUserFavorites", "tracks", {"type": "tracks"})[1]
 
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        data = self.request("GET", "catalog/search", {"query": query, "type": "tracks", "limit": limit})
+        return (data.get("tracks") or {}).get("items") or []
+
     # Changing
 
     def create_playlist(self, name: str, description: str = "", public: bool = False) -> dict:
@@ -368,6 +372,11 @@ class QobuzService(EntryService):
 
     def _create_name(self, name: str) -> str:
         return plain_name(name)
+
+    def search(self, query: str, limit: int = 10) -> list[Track]:
+        """Catalogue tracks for a search; only ones Qobuz can stream."""
+        return [to_track(item) for item in self.client.search(query, limit)
+                if item.get("id") is not None and item.get("streamable") is not False]
 
     def _after_rename(self, remote_id: str, name: str) -> list[str]:
         if plain_name(name) == name:
