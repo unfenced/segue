@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import backup, changes, edits, remote, select
+from . import backup, changes, edits, remote, select, sync
 from .formats import read_playlists
 from .ops import DeletePlaylist, Operation
 from .store import Store
@@ -190,8 +190,35 @@ def undo(store: Store, services: dict, backup_folder: Path, backup_choice: str |
     return result
 
 
+def sync_apply(store: Store, services: dict, backup_folder: Path, backup_choice: str | None = None,
+               include: set[int] = frozenset()) -> dict:
+    """Sync linked playlists (see sync.py). Asks for a backup first when songs or playlists would go."""
+    plans = sync.chosen(sync.plan(store, set(services)), set(include))
+    removing = [p for p in plans if not p.ends and (p.delete is not None or any(s.remove_positions for s in p.steps))]
+    reasons = []
+    if removing:
+        touched = {s.service for p in removing for s in p.steps if s.remove_positions}
+        touched |= {sync.service_of(store, p.delete) for p in removing if p.delete is not None}
+        reasons = service_reasons(store, {s for s in touched if s})
+        reasons += delete_reasons(store, [DeletePlaylist(p.delete) for p in removing if p.delete is not None])
+    if (stop := _resolve_backup(store, reasons, backup_choice, backup_folder)) is not None:
+        return stop
+    r = sync.apply(store, services, set(include))
+    result: dict = {"done": True, "batch": r.batch_id, "synced": r.synced, "ended": r.ended, "held": r.held}
+    if r.push is not None:
+        result["push"] = _report(r.push)
+    if r.batch_id:
+        result["description"] = changes.get_batch(store, r.batch_id).description
+    elif r.synced:
+        result["message"] = "Everything was already in sync."
+    return result
+
+
 def _push(store: Store, services: dict) -> dict:
-    report = remote.push(store, services)
+    return _report(remote.push(store, services))
+
+
+def _report(report: remote.PushReport) -> dict:
     return {
         "ok": report.ok,
         "written": [{"playlist": name, "service": where, "notes": notes} for name, where, notes in report.written],

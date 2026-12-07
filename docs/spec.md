@@ -10,7 +10,8 @@ and build on the same pieces.
 ## 1. The library
 
 Segue keeps a local copy of each connected service's library and organizes that copy.
-Changes only reach the service when they are committed (see [section 4](#4-safety-backups-apply-modes-undo)).
+Changes only reach the service when they are committed (see [section 4](#4-safety-backups-apply-modes-undo)),
+or when you sync linked playlists (see [section 5](#5-sync)).
 
 ### Playlist kinds
 
@@ -151,29 +152,48 @@ creates a **new** playlist, so its old link and followers don't come back.
 Before a commit, Segue re-reads the affected playlists. If one changed on the service in the
 meantime (for example, edited on your phone), it shows the conflict instead of overwriting it.
 
-## 5. Sync rules (later)
+## 5. Sync
 
-- **You define the rules:** which services; which playlists (all, by matching name, or chosen
-  pairs); one-way or two-way; whether followed playlists and Liked songs are included.
-- **Sync by name:** one rule covers every playlist with the same name across the chosen
-  services, including new ones that appear later.
-- **Deletion propagates:** removing a track, or deleting a playlist, on one service removes it
-  on the others. Guards, based on SongMirror's: a cap on how much one pass may remove, and
-  skipping a pass when a service suddenly returns far fewer tracks (a failed read must not
-  look like a deletion). A track that simply has no match on another service is never treated
-  as a deletion.
-- **Not while organizing:** **Assumption:** syncs pause while there are staged changes. What
-  you commit after organizing becomes the new starting point for sync (see the open questions).
-- Schedules, and a dry-run preview of every sync pass.
+**Built** (December 2026). The use case: you've moved to Qobuz and build your playlists there,
+but you still add a song to a Spotify playlist now and then (or someone sends you one there).
+A sync copies that song into the Qobuz copy. Playlists you make on Qobuz don't go to Spotify
+unless you link them.
 
-## 6. Transfers (later)
+- **Main service.** The one that should hold your full playlists (Qobuz by default; a
+  setting). Links point into it by default.
+- **Links.** A link pairs a playlist with one on another service: a same-named one (suggested),
+  any one you pick, or a new copy Segue makes on the first sync (a **transfer**). Liked songs
+  link to liked songs (favorites). One-way by default; a link can be switched to both ways.
+  Followed playlists can be linked one way (to keep your copy up to date with the curator's),
+  and are hidden from the suggestions unless you show them.
+- **What a sync does.** Reads the linked services again, matches new songs, then compares
+  each playlist with what it held after the previous sync. Songs added since then are added
+  to the other playlist (at the end, unless it already has the song or a duplicate of it by
+  your duplicate setting). Songs removed since then are removed there. The first sync only
+  adds. Songs the other service doesn't have stay in Segue's copy, greyed out.
+- **Preview first.** Every sync shows what it will change, per playlist, and is written as one
+  change that can be undone (which also resets what the next sync compares with).
+- **Guards** (from SongMirror): a link is held back, until you include it, when its sync would
+  remove more than 10 songs and more than a quarter of the playlist; when a playlist reads less
+  than half as long as at the last sync (a failed read must not look like deletions); or when it
+  would delete a playlist. A song that just has no match on the other service is never a
+  deletion.
+- **Deletions.** On a one-way link, deleting either playlist ends the link and keeps the other.
+  On a two-way link, deleting one deletes the other, but only after you include it (held).
+  This is how "deletions propagate, but not while organizing" works out: organizing your main
+  service (merging *Gym 2* into *Gym* and deleting *Gym 2*) ends the one-way link instead of
+  touching Spotify.
+- **Not while organizing.** A sync needs no staged changes: commit or discard them first.
+- **Later:** scheduled syncs; sync rules by name for playlists made in future; a Spotify
+  catalogue search so songs only on Qobuz can be added on Spotify too.
 
-- Copy playlists and Liked songs between services, and between two accounts on the same
-  service. Later possibly saved albums and followed artists.
-- A match review for uncertain matches. Unmatched tracks are kept greyed out as in
-  [section 1](#unmatched-and-unavailable-tracks).
-- Transfer from a public playlist link without following it first.
-- Keep the date-added order where the service allows it.
+## 6. Transfers
+
+- **Built:** copying a playlist to another service is a link to a new copy (see above), so it
+  stays up to date afterwards too. Matching shows doubtful matches for review (Songs page).
+- **Later:** copying between two accounts on the same service; transfer from a public playlist
+  link without following it first; saved albums and followed artists; keeping the date-added
+  order where the service allows it.
 
 ## 7. Import and export
 
@@ -222,9 +242,6 @@ meantime (for example, edited on your phone), it shows the conflict instead of o
 
 ## Open questions
 
-1. **Sync while organizing.** Say Spotify *Gym* and *Gym 2* are both synced to TIDAL, and you
-   merge *Gym 2* into *Gym* on Spotify and delete *Gym 2*. Should TIDAL get the same result
-   (its *Gym 2* deleted and the tracks merged into its *Gym*), or should TIDAL's *Gym 2* be
-   left alone because the deletion was organizing, not a real deletion?
-2. **Default for followed playlists in sync rules:** excluded unless you include them, or the
-   other way around?
+1. **Sync while organizing** (partly settled by the sync design above): on a two-way link,
+   should merging *Gym 2* into *Gym* on one service also merge them on the other, instead of
+   holding the deletion for you to confirm?

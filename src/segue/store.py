@@ -16,7 +16,7 @@ from .model import (
     EntryState, Playlist, PlaylistEntry, PlaylistState, ServiceRef, Track, normalize, normalize_isrc,
 )
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Two durations further apart than this mean two different recordings.
 DURATION_TOLERANCE_MS = 3000
@@ -195,7 +195,33 @@ CREATE TABLE match_suggestions (
 );
 """
 
-_SCHEMA += _LOG_SCHEMA + _REMOTE_SCHEMA + _MATCH_SCHEMA
+_SYNC_SCHEMA = """
+-- Linked playlists: changes in one are copied into the other when you sync.
+CREATE TABLE sync_links (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_id      INTEGER NOT NULL,   -- the playlist changes are copied from
+    from_service TEXT NOT NULL,
+    to_id        INTEGER,            -- the playlist they're copied into; NULL: created on the next sync
+    to_service   TEXT NOT NULL,
+    both_ways    INTEGER NOT NULL DEFAULT 0,  -- 1: changes in the second are copied back too
+    created_at   TEXT NOT NULL,
+    UNIQUE (from_id, to_service)
+);
+
+-- What both playlists held after each sync, so the next one can tell what changed since.
+-- One made by a sync that was later undone doesn't count (see sync.baseline).
+CREATE TABLE sync_baselines (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    link_id   INTEGER NOT NULL REFERENCES sync_links(id) ON DELETE CASCADE,
+    batch_id  INTEGER,         -- the change the sync made; NULL when it had nothing to change
+    from_ids  TEXT NOT NULL,   -- track IDs as ",1,2,3," so a merge can find them with LIKE
+    to_ids    TEXT NOT NULL,
+    synced_at TEXT NOT NULL
+);
+CREATE INDEX sync_baselines_link ON sync_baselines(link_id, id);
+"""
+
+_SCHEMA += _LOG_SCHEMA + _REMOTE_SCHEMA + _MATCH_SCHEMA + _SYNC_SCHEMA
 
 # Upgrades from each older schema version to the next.
 _MIGRATIONS = {
@@ -234,6 +260,7 @@ UPDATE settings SET value = 'auto' WHERE key = 'apply_mode' AND value NOT IN ('s
     5: "ALTER TABLE playlist_entries ADD COLUMN handle TEXT;" + _REMOTE_SCHEMA,
     6: "ALTER TABLE track_refs ADD COLUMN matched_by TEXT; ALTER TABLE track_refs ADD COLUMN score REAL;"
        + _MATCH_SCHEMA,
+    7: _SYNC_SCHEMA,
 }
 
 
@@ -716,6 +743,14 @@ class Store:
         for row in self.db.execute("SELECT rowid, state FROM remote_state WHERE state LIKE ?",
                                    (f'%"track_id": {drop}%',)).fetchall():
             self.db.execute("UPDATE remote_state SET state = ? WHERE rowid = ?", (fix(row["state"]), row["rowid"]))
+        old = f",{drop},"
+        for column in ("from_ids", "to_ids"):
+            for row in self.db.execute(f"SELECT rowid, {column} FROM sync_baselines WHERE {column} LIKE ?",
+                                       (f"%{old}%",)).fetchall():
+                ids = [i for i in row[1].strip(",").split(",") if i]
+                fixed = sorted({keep if i == str(drop) else int(i) for i in ids})
+                self.db.execute(f"UPDATE sync_baselines SET {column} = ? WHERE rowid = ?",
+                                ("," + ",".join(map(str, fixed)) + ",", row[0]))
 
     def checked(self, track_id: int, kind: str) -> str | None:
         row = self.db.execute("SELECT result FROM match_checks WHERE track_id = ? AND kind = ?",

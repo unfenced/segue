@@ -206,6 +206,28 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("match", help="match songs across your services (Spotify ISRCs, Qobuz search)")
     p.set_defaults(func=cmd_match)
 
+    p = sub.add_parser("links", help="list linked playlists (kept in step by: segue sync)")
+    p.set_defaults(func=cmd_links)
+    p = sub.add_parser("link", help="link a playlist to one on another service, so syncing copies its changes")
+    p.add_argument("from_id", type=int, nargs="?", help="the playlist changes are copied from")
+    p.add_argument("to_id", type=int, nargs="?", help="the playlist they go into (default: a new copy on the main service)")
+    p.add_argument("--both", action="store_true", help="copy changes both ways")
+    p.add_argument("--auto", action="store_true", help="link every playlist with a same-named one on the main service, "
+                   "and liked songs to liked songs")
+    p.add_argument("--main", help="the service that holds your full playlists (default: qobuz)")
+    p.set_defaults(func=cmd_link)
+    p = sub.add_parser("unlink", help="remove a link (both playlists stay as they are)")
+    p.add_argument("link_id", type=int)
+    p.set_defaults(func=cmd_unlink)
+    p = sub.add_parser("sync", help="copy what changed in linked playlists since the last sync")
+    p.add_argument("--no-read", action="store_true", help="don't read the services again first")
+    p.add_argument("--include", type=int, nargs="*", default=[], metavar="LINK_ID",
+                   help="also sync these links, which were held back (large removals, deletions)")
+    p.add_argument("--yes", action="store_true", help="don't ask before writing")
+    p.add_argument("--backup", action="store_true", help="make a backup first if one is needed")
+    p.add_argument("--no-backup", action="store_true", help="go ahead without a backup")
+    p.set_defaults(func=cmd_sync)
+
     p = sub.add_parser("ui", help="open Segue's interface in your browser")
     p.add_argument("--port", type=int, default=8790)
     p.add_argument("--no-browser", action="store_true", help="don't open the browser; just print the address")
@@ -550,6 +572,101 @@ def cmd_match(store: Store, args) -> int:
     print(f"found {r.isrcs_found} ISRCs, merged {r.merged} songs that were the same, linked {r.linked} to Qobuz, "
           f"{r.suggested} to check (segue ui → Songs), {r.not_found} not found on Qobuz")
     return 0
+
+
+def cmd_links(store: Store, args) -> int:
+    from . import sync
+
+    found = sync.links(store)
+    if not found:
+        print("no linked playlists; link some with: segue link --auto  (or segue link FROM_ID [TO_ID])")
+    for link in found:
+        source = store.playlist_state(link.from_id)
+        target = store.playlist_state(link.to_id) if link.to_id else None
+        arrow = "<->" if link.both else "->"
+        to = f"{target.name!r}" if target else ("a new copy" if link.to_id is None else "(deleted)")
+        when = sync.last_synced(store, link.id)
+        print(f"link {link.id}: {link.from_service} {source.name if source else '(deleted)'!r} {arrow} "
+              f"{link.to_service} {to}" + (f"  (synced {when[:16].replace('T', ' ')})" if when else "  (not synced yet)"))
+    return 0
+
+
+def cmd_link(store: Store, args) -> int:
+    from . import sync
+
+    if args.main:
+        sync.set_main_service(store, args.main, SERVICES)
+    if args.auto:
+        made = 0
+        for item in sync.suggest(store)["suggestions"]:
+            if item["to"] is None or item["from"]["kind"] == "followed":
+                continue
+            sync.add_link(store, item["from"]["id"], item["to"]["id"])
+            made += 1
+            print(f"linked {item['from']['service']} {item['from']['name']!r} -> {item['to']['name']!r}")
+        print(f"{made} links made. Playlists without a same-named one aren't linked; "
+              "link them one by one to copy them: segue link FROM_ID")
+        return 0
+    if args.from_id is None:
+        raise ValueError("give a playlist ID (see: segue list), or use --auto")
+    link_id = sync.add_link(store, args.from_id, args.to_id, None, args.both)
+    print(f"made link {link_id}; copy changes now with: segue sync")
+    return 0
+
+
+def cmd_unlink(store: Store, args) -> int:
+    from . import sync
+
+    sync.remove_link(store, args.link_id)
+    print(f"removed link {args.link_id}; both playlists stay as they are")
+    return 0
+
+
+def cmd_sync(store: Store, args) -> int:
+    from . import matching, sync
+
+    services = _services(args)
+    if changes.staged_changes(store):
+        raise ValueError("you have staged changes; commit or discard them before syncing")
+    if not args.no_read:
+        involved = sorted({s for l in sync.links(store) for s in (l.from_service, l.to_service)} & set(services))
+        for name in involved:
+            print(f"reading your library from {services[name].display}…")
+            remote.pull(store, services[name])
+        print("matching new songs…")
+        matching.run(store, services)
+    include = set(args.include)
+    plans = sync.plan(store, set(services))
+    todo = sync.chosen(plans, include)
+    for p in plans:
+        lines = sync.describe(store, p)
+        if not lines and not p.held:
+            continue
+        print(f"{p.from_name}:")
+        for line in lines:
+            print(f"  {line}")
+        if p.held and p.link.id not in include:
+            print(f"  held: {p.held}. To include it: segue sync --include {p.link.id}")
+    if not any(p.changes or p.ends for p in todo):
+        result = sync.apply(store, services, include)
+        print("everything is in sync" + (f" ({result.synced} links)" if result.synced else ""))
+        return 0
+    if not args.yes and _interactive() and not _confirm("Sync now? [Y/n] "):
+        print("nothing changed")
+        return 1
+    removing = [p for p in todo if p.delete is not None or any(s.remove_positions for s in p.steps)]
+    if removing:
+        _service_backup_gate(store, args, {s.service for p in removing for s in p.steps} | {p.link.to_service for p in removing})
+    result = sync.apply(store, services, include)
+    if result.push is not None:
+        for name, where, notes in result.push.written:
+            print(f"  {where}: wrote {name!r}" + (f" ({'; '.join(notes)})" if notes else ""))
+        for line in result.push.conflicts + result.push.errors:
+            print(f"  ! {line}")
+    for line in result.ended:
+        print(f"  link ended: {line}")
+    print(f"synced {result.synced} links" + (f" (undo with: segue undo {result.batch_id})" if result.batch_id else ""))
+    return 0 if result.push is None or result.push.ok else 1
 
 
 def cmd_ui(store: Store, args) -> int:

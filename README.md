@@ -33,7 +33,7 @@ Every action shows a preview first, and Segue asks for a backup whenever one is 
 
 ## Status
 
-Steps 1–4 are done (see the build order below):
+Steps 1–8 are done (see the build order below). The basics:
 
 - the neutral track library, the SQLite store, and JSON/CSV/M3U import and export;
 - the change log, with safe mode (staged, undo until commit) and auto mode (applied at once,
@@ -54,6 +54,13 @@ tested against a simulated Qobuz; run `segue qobuz probe` to check it on your ac
 open.spotify.com, then read and commit like Qobuz. Setup: **[docs/spotify.md](docs/spotify.md)**.
 It's tested against a simulated Spotify web player; run `segue spotify probe` to check it on
 your account.
+
+**Sync between services.** Link a Spotify playlist to its Qobuz copy (Segue suggests pairs
+with the same name, and liked songs to favorites), or to a new copy that Segue makes. Then press
+**Sync now** on the Sync page (or run `segue sync`) whenever you like: Segue reads both
+libraries again, matches new songs, shows what it would change, and copies only what changed
+since the last sync into your main service (Qobuz by default). Playlists you don't link stay
+where they are. Links can also go both ways. See [Sync](docs/spec.md#5-sync) in the spec.
 
 ```bash
 uv run segue setup                              # what counts as a duplicate, safe or auto mode
@@ -99,6 +106,12 @@ uv run segue pull qobuz                         # your Qobuz library into Segue
 uv run segue commit                             # writes staged changes to Qobuz, then final
 uv run segue commit --local                     # final in Segue only; writes nothing
 uv run segue config destinations qobuz,spotify  # where new playlists show up (one or more)
+uv run segue link --auto                        # link same-named playlists (and liked songs) into Qobuz
+uv run segue link 12                            # copy playlist 12 to a new playlist on Qobuz
+uv run segue link 12 40 --both                  # keep 12 and 40 in step both ways
+uv run segue links                              # what's linked, and when it last synced
+uv run segue sync                               # read both, match new songs, preview, copy changes
+uv run segue unlink 3
 uv run pytest
 ```
 
@@ -156,9 +169,10 @@ The full feature spec, with open questions, is in **[docs/spec.md](docs/spec.md)
    be undone.
 5. **Your playlists vs. followed ones**, and **Liked songs** as one collection everywhere,
    translated per service (a collection on Spotify, a favorite tag on Qobuz).
-6. **Later: transfers and sync rules.** Copy and sync across services, with deletions
-   propagating, followed playlists excludable, and unmatched tracks kept greyed out instead
-   of dropped.
+6. **Transfers and sync.** Link playlists across services and sync them when you want:
+   additions and removals are copied into your main service (or both ways), followed
+   playlists are left out unless you include them, and unmatched tracks are kept greyed out
+   instead of dropped.
 
 ## Core idea: a neutral track model
 
@@ -219,7 +233,7 @@ Every connector declares **how** it connects and **what** the connection allows:
   (`list_playlists`, `get_tracks`, `search`, `create_playlist`, `delete_playlist`,
   `add_tracks`, `remove_tracks`, `reorder`, `rename`).
 - **Library store**: local SQLite with tracks, service IDs, playlists, snapshots,
-  sync rules and the operation log.
+  playlist links with their sync baselines, and the operation log.
 - **Engine**: matching, dedupe, merge, diff and sync planning. Produces planned operations;
   never writes to a service directly.
 - **Change log** (`changes.py`): applies operations right away and records before/after
@@ -253,11 +267,15 @@ Organizing comes first; transfers and sync come after.
    and every request needs a token that only the page Segue served carries.
 7. Cross-service matching ✅ (`segue match`, or Songs → Match songs): Spotify ISRCs from the web
    player, songs with the same ISRC merged into one, a Qobuz catalogue search for the rest, and a
-   review list for doubtful matches. Next: linked playlists (one playlist across services) and
-   adding what's missing on Qobuz; a Spotify catalogue search for Qobuz-only songs.
-8. Your music files (MP3, FLAC, …) and a player: local files first, then Qobuz. When a song is
+   review list for doubtful matches. Next: a Spotify catalogue search for Qobuz-only songs.
+8. ✅ **Sync and transfers** (`segue sync`, or the Sync page): linked playlists, one way into
+   your main service or both ways, synced when you press the button, with a preview, undo and
+   SongMirror's guards. Copying a playlist to another service is a link to a new copy. Next:
+   scheduled syncs, rules by name for future playlists.
+9. Your music files (MP3, FLAC, …) and a player: local files first, then Qobuz. When a song is
    on several services, it plays from the one your account can play (Qobuz for you).
-9. Sync rules.
+10. Listening history: Last.fm play counts as columns to sort by, and a time map of what you
+   listened to when (from Last.fm and Spotify's extended streaming history).
 
 ## Prior art and credits
 

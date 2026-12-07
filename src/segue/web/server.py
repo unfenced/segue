@@ -16,12 +16,13 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .. import __version__, actions, analysis, backup, changes, dupes, matching, remote, select
+from .. import __version__, actions, analysis, backup, changes, dupes, matching, remote, select, sync
 from ..changes import ChangeError
 from ..connectors import qobuz, qobuz_probe, spotify_web, spotify_web_probe
 from ..connectors.common import SecretFile
 from ..formats import read_playlists
 from ..remote import RemoteError
+from ..sync import SyncError
 from ..store import Store
 
 STATIC = Path(__file__).parent / "static"
@@ -38,7 +39,7 @@ class App:
         self.db_path = Path(db_path)
         self.lock = threading.Lock()
         self._services = services  # for tests: a function returning {name: service}
-        self.job: dict | None = None  # the background job (matching), for progress
+        self.job: dict | None = None  # the background job (matching, or reading for a sync), for progress
         self._stop = threading.Event()
 
     # Plumbing
@@ -75,7 +76,7 @@ class App:
             try:
                 with self.store() as store:
                     return 200, handler(store, *args, query=query, body=body)
-            except (ValueError, KeyError, ChangeError, RemoteError, qobuz.QobuzError, spotify_web.SpotifyWebError) as e:
+            except (ValueError, KeyError, ChangeError, RemoteError, SyncError, qobuz.QobuzError, spotify_web.SpotifyWebError) as e:
                 return 400, {"error": e.args[0] if isinstance(e, KeyError) else str(e)}
 
     # Overview
@@ -254,12 +255,16 @@ class App:
         return {"ok": True}
 
     def post_match(self, store: Store, query, body):
-        if self.job and not self.job["finished"]:
-            raise ValueError("matching is already running")
         services = self.services()
         if not services:
             raise ValueError("connect Spotify or Qobuz first")
-        job = {"name": "match", "stage": "Starting", "done": 0, "total": 0,
+        return self._start_job("match", lambda st, progress: matching.run(st, services, progress, self._stop.is_set).__dict__)
+
+    def _start_job(self, name: str, fn) -> dict:
+        """Run ``fn(store, progress)`` in the background; its result ends up in GET /api/job."""
+        if self.job and not self.job["finished"]:
+            raise ValueError({"match": "matching", "sync": "reading for a sync"}[self.job["name"]] + " is already running")
+        job = {"name": name, "stage": "Starting", "done": 0, "total": 0,
                "finished": False, "error": None, "result": None}
         self.job = job
         self._stop.clear()
@@ -270,13 +275,13 @@ class App:
         def work() -> None:
             try:
                 with Store(self.db_path) as job_store:
-                    job["result"] = matching.run(job_store, services, progress, self._stop.is_set).__dict__
+                    job["result"] = fn(job_store, progress)
             except Exception as e:  # report it in the interface rather than lose it
                 job["error"] = str(e)
             finally:
                 job["finished"] = True
 
-        threading.Thread(target=work, name="segue-match", daemon=True).start()
+        threading.Thread(target=work, name=f"segue-{name}", daemon=True).start()
         return job
 
     def get_job(self, store: Store, query, body):
@@ -285,6 +290,77 @@ class App:
     def post_job_stop(self, store: Store, query, body):
         self._stop.set()
         return {"stopping": True}
+
+    # Sync
+
+    def _playlist_info(self, store: Store, pid: int | None) -> dict | None:
+        state = store.playlist_state(pid) if pid else None
+        if state is None:
+            return None
+        return {"id": pid, "name": state.name, "tracks": len(state.entries), "kind": state.kind,
+                "service": sync.service_of(store, pid)}
+
+    def get_sync(self, store: Store, query, body):
+        rows = []
+        for link in sync.links(store):
+            rows.append({"id": link.id, "both": link.both, "last_synced": sync.last_synced(store, link.id),
+                         "from": self._playlist_info(store, link.from_id), "from_service": link.from_service,
+                         "to": self._playlist_info(store, link.to_id), "to_service": link.to_service})
+        return {"main": sync.main_service(store), "links": rows, "connected": sorted(self.services()),
+                "services": list(SERVICES), "staged": len(changes.batches(store, ["staged"]))}
+
+    def get_sync_suggest(self, store: Store, query, body):
+        return sync.suggest(store, query.get("main") or None)
+
+    def post_sync_link(self, store: Store, query, body):
+        made, errors = 0, []
+        for item in body.get("links") or []:
+            try:
+                sync.add_link(store, int(item["from_id"]), int(item["to_id"]) if item.get("to_id") else None,
+                              item.get("to_service") or None, bool(item.get("both")))
+                made += 1
+            except SyncError as e:
+                errors.append(str(e))
+        return {"linked": made, "errors": errors}
+
+    def post_sync_unlink(self, store: Store, query, body):
+        sync.remove_link(store, int(body["id"]))
+        return {"ok": True}
+
+    def post_sync_direction(self, store: Store, query, body):
+        sync.set_both_ways(store, int(body["id"]), bool(body.get("both")))
+        return {"ok": True}
+
+    def post_sync_main(self, store: Store, query, body):
+        sync.set_main_service(store, body.get("service", ""), SERVICES)
+        return {"main": sync.main_service(store)}
+
+    def post_sync_read(self, store: Store, query, body):
+        """Read every service with links again and match new songs, in the background; then GET sync/plan."""
+        if changes.staged_changes(store):
+            raise ValueError("you have staged changes; commit or discard them before syncing")
+        services = self.services()
+        involved = sorted({s for l in sync.links(store) for s in (l.from_service, l.to_service)} & set(services))
+        if not involved:
+            raise ValueError("link some playlists first, and connect their services")
+
+        def work(st: Store, progress) -> dict:
+            pulled = {}
+            for name in involved:
+                progress(f"Reading your {services[name].display} library", 0, 0)
+                r = remote.pull(st, services[name])
+                pulled[name] = {"added": r.added, "updated": r.updated, "removed": r.removed}
+            match = matching.run(st, services, progress, self._stop.is_set)
+            return {"pulled": pulled, "match": match.__dict__}
+
+        return self._start_job("sync", work)
+
+    def get_sync_plan(self, store: Store, query, body):
+        return [sync.to_dict(store, p) for p in sync.plan(store, set(self.services()))]
+
+    def post_sync_apply(self, store: Store, query, body):
+        return actions.sync_apply(store, self.services(), self.backup_folder, body.get("backup"),
+                                  {int(i) for i in body.get("include") or []})
 
     # Settings
 

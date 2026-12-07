@@ -132,9 +132,12 @@ function report(r, prefix = "") {
   if (r.message) toast(r.message);
   if (r.description) toast(prefix + (prefix ? r.description : capital(r.description)) + (r.status === "staged" ? " (staged)" : ""), "ok");
   if (r.committed && r.committed.length) toast(`Committed ${plural(r.committed.length, "change")}. They're final now.`, "ok");
+  for (const line of r.ended || []) toast("Link ended: " + line);
+  for (const line of r.held || []) toast("Held back: " + line);
   const p = r.push;
   if (p) {
-    if (p.written.length) toast(`Wrote ${plural(p.written.length, "playlist")} to Qobuz.`, "ok");
+    const where = [...new Set(p.written.map(w => w.service))].join(" and ");
+    if (p.written.length) toast(`Wrote ${plural(p.written.length, "playlist")} to ${where}.`, "ok");
     for (const w of p.written) for (const n of w.notes) toast(`${w.playlist}: ${n}`);
     for (const line of [...p.conflicts, ...p.errors]) toast(line, "error");
     for (const line of p.unmatched) toast(line);
@@ -164,8 +167,8 @@ document.getElementById("redo").onclick = () => applyWithBackup(b => api("redo",
 
 // ---------- views ----------
 
-const views = { library: viewLibrary, playlist: viewPlaylist, songs: viewSongs, look: viewLook, changes: viewChanges,
-                connect: viewConnect, settings: viewSettings };
+const views = { library: viewLibrary, playlist: viewPlaylist, songs: viewSongs, sync: viewSync, look: viewLook,
+                changes: viewChanges, connect: viewConnect, settings: viewSettings };
 
 let renderSeq = 0;
 
@@ -460,7 +463,7 @@ function badges(services) {
 async function viewSongs(arg) {
   if (arg === "check") return viewSuggestions();
   const job = await api("job");
-  if (job && job.finished && job.result && matchCard.seen !== job) {
+  if (job && job.name === "match" && job.finished && job.result && matchCard.seen !== job) {
     // A run finished since the list was loaded: reload it, and say what changed.
     if (matchCard.seen !== undefined) {
       const r = job.result;
@@ -592,6 +595,179 @@ async function viewSuggestions() {
         h("button", { onclick: () => decide(s, false, row) }, "Different")));
     return row;
   }));
+}
+
+// Sync: linked playlists across services
+
+function svcBadge(service) {
+  return h("span", { class: "svc " + service, title: SERVICE_LABEL[service] || service }, SERVICE_LETTER[service] || "?");
+}
+
+async function viewSync() {
+  const [info, job] = await Promise.all([api("sync"), api("job")]);
+  const main = info.main, mainName = SERVICE_LABEL[main];
+  const others = info.services.filter(s => s !== main).map(s => SERVICE_LABEL[s]).join(" or ");
+  const running = job && job.name === "sync" && !job.finished;
+  if (job && job.name === "sync" && job.finished && viewSync.seen !== job) {
+    const first = viewSync.seen === undefined;
+    viewSync.seen = job;
+    library = null; songs = null;
+    if (!first) {  // a read this page started has finished: show what syncing would do
+      if (job.error) toast("Reading stopped with an error: " + job.error, "error");
+      else setTimeout(syncPreview, 0);
+    }
+  }
+  const head = h("div", { class: "page-head" },
+    h("div", {}, h("h1", {}, "Sync"),
+      h("p", { class: "muted" }, `Linked playlists stay in step. Songs you add to a ${others} playlist (or remove from it) are copied into its ${mainName} copy when you sync. Playlists you don't link are left alone.`)),
+    h("span", { class: "spacer" }),
+    h("button", { onclick: linkDialog }, "Find playlists to link"),
+    h("button", { class: "primary", disabled: !info.links.length || running || info.staged > 0, onclick: startSync }, "Sync now"));
+  const mainPicker = h("div", { class: "row", style: "margin-bottom:14px" },
+    h("label", { for: "sync-main" }, "Main service, which holds your full playlists:"),
+    h("select", { id: "sync-main", onchange: async e => {
+      try { await api("sync/main", { service: e.target.value }); render(); } catch (err) { toast(err.message, "error"); }
+    } }, info.services.map(s => h("option", { value: s, selected: s === main }, SERVICE_LABEL[s]))));
+  let progress = null;
+  if (running) {
+    const pct = job.total ? Math.round(100 * job.done / job.total) : 100;
+    progress = h("div", { class: "card", style: "margin-bottom:14px" },
+      h("div", { class: "row" }, h("strong", {}, job.stage), h("span", { class: "muted" }, job.total ? `${job.done} of ${job.total}` : ""),
+        h("span", { class: "spacer" }),
+        job.total ? h("button", { class: "small", onclick: async () => { await api("job/stop", {}); toast("Skipping the rest of the matching…"); } }, "Skip matching") : null),
+      h("div", { class: "progress" + (job.total ? "" : " busy-bar") }, h("div", { style: `width:${pct}%` })),
+      h("p", { class: "muted small" }, "Reading both libraries again and matching new songs, so the sync works from what's there now. Then you'll see what it would change."));
+    setTimeout(() => { if (location.hash.startsWith("#/sync")) render(); }, 1500);
+  }
+  const warn = info.staged ? h("div", { class: "notice warn" }, `You have ${plural(info.staged, "staged change")}. Commit or discard them on the Changes page before syncing.`) : null;
+  if (!info.links.length) {
+    return h("div", {}, head, mainPicker, warn, progress, h("div", { class: "card empty" },
+      h("h2", {}, "No linked playlists yet"),
+      h("p", {}, `Link a ${others} playlist to its ${mainName} copy, or to a new copy that Segue makes. Segue suggests pairs with the same name.`),
+      h("button", { class: "primary", onclick: linkDialog }, "Find playlists to link")));
+  }
+  const row = l => {
+    const from = l.from, to = l.to;
+    const toCell = to ? [svcBadge(l.to_service), " ", to.name, h("span", { class: "muted small" }, ` ${to.tracks}`)]
+      : [svcBadge(l.to_service), " ", h("span", { class: "muted" }, from && !l.last_synced ? "New copy, made on the next sync" : "(deleted)")];
+    const toggle = h("button", { class: "ghost small", title: l.both ? "Both ways: changes on either side are copied to the other. Click for one way." : `One way: changes are copied into ${SERVICE_LABEL[l.to_service]}. Click for both ways.`,
+      onclick: async () => { try { await api("sync/direction", { id: l.id, both: !l.both }); render(); } catch (e) { toast(e.message, "error"); } } },
+      l.both ? "⇄" : "→");
+    const unlink = async () => {
+      const ok = await dialog("Unlink these playlists?", h("p", {}, "Both playlists stay as they are; syncing just stops copying changes between them."),
+        [{ label: "Cancel", value: false }, { label: "Unlink", class: "primary", value: true }]);
+      if (ok) { await api("sync/unlink", { id: l.id }); render(); }
+    };
+    return h("tr", {},
+      h("td", {}, svcBadge(l.from_service), " ", from ? from.name : h("span", { class: "muted" }, "(deleted)"),
+        from ? h("span", { class: "muted small" }, ` ${from.tracks}`) : null, from && from.kind === "followed" ? h("span", { class: "tag" }, "followed") : null),
+      h("td", { style: "text-align:center" }, toggle),
+      h("td", {}, toCell),
+      h("td", { class: "muted small hide-narrow" }, l.last_synced ? when(l.last_synced) : "not yet"),
+      h("td", { class: "num" }, h("button", { class: "ghost small", onclick: unlink }, "Unlink")));
+  };
+  return h("div", {}, head, mainPicker, warn, progress,
+    h("table", { class: "table" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Copied from"), h("th", {}, ""), h("th", {}, "Into"), h("th", { class: "hide-narrow" }, "Last synced"), h("th", {}, ""))),
+      h("tbody", {}, info.links.map(row))),
+    h("p", { class: "muted small", style: "margin-top:10px" },
+      "Each sync copies only what changed since the last one: new songs are added at the end, removed songs are removed. Songs you removed from the copy yourself don't come back, and songs a service doesn't have stay greyed out in Segue. A sync can be undone like any other change."));
+}
+
+async function startSync() {
+  try { viewSync.seen = null; await api("sync/read", {}); render(); } catch (e) { toast(e.message, "error"); }
+}
+
+async function syncPreview() {
+  let plans;
+  try { plans = await api("sync/plan"); } catch (e) { return toast(e.message, "error"); }
+  const shown = plans.filter(p => p.changes || p.ends || p.held || p.waiting);
+  if (!shown.length) {
+    const r = await api("sync/apply", {}).catch(e => ({ error: e.message }));
+    if (r.error) return toast(r.error, "error");
+    toast(`Everything is already in sync (${plural(plans.length, "linked playlist")}).`, "ok");
+    return render();
+  }
+  const include = new Set();
+  const body = h("div", {},
+    h("p", { class: "muted" }, `${plural(plans.length - shown.length, "linked playlist")} already in sync.`),
+    shown.map(p => h("div", { style: "border-top:1px solid var(--line);padding:8px 0" },
+      h("div", {}, svcBadge(p.from_service), " ", h("strong", {}, p.from), " ", p.both ? "⇄" : "→", " ", svcBadge(p.to_service), " ", p.to),
+      h("ul", { class: "lines" }, p.lines.map(l => h("li", {}, l))),
+      p.held ? h("div", { class: "notice warn" },
+        h("p", {}, "Held back: " + p.held + "."),
+        h("label", { class: "check" }, h("input", { type: "checkbox", onchange: e => e.target.checked ? include.add(p.link) : include.delete(p.link) }), "Include this one")) : null)),
+    h("div", { class: "notice" }, "This is written to your services right away. You can undo it afterwards with Undo."));
+  const ok = await dialog("Sync linked playlists", body, [
+    { label: "Cancel", value: false },
+    { label: "Sync now", class: "primary", value: true }]);
+  if (!ok) return;
+  await applyWithBackup(b => api("sync/apply", { include: [...include], backup: b }), "Syncing…");
+}
+
+async function linkDialog() {
+  let data;
+  try { data = await api("sync/suggest"); } catch (e) { return toast(e.message, "error"); }
+  const mainName = SERVICE_LABEL[data.main];
+  if (!data.suggestions.length) {
+    return dialog("Nothing to link", h("p", {}, `Every playlist from your other services is linked to ${mainName} already, or there are none yet. Read your libraries on the Services page first.`),
+      [{ label: "OK", value: true }]);
+  }
+  const rows = data.suggestions.map(s => ({ s, on: s.reason !== "only here" && s.from.kind !== "followed", to: s.to ? s.to.id : null }));
+  const byId = Object.fromEntries(data.targets.map(t => [t.id, t]));
+  let showFollowed = false;
+  const list = h("div");
+  const followed = rows.filter(r => r.s.from.kind === "followed").length;
+  const targetCell = r => {
+    const cell = h("td", {});
+    const label = () => r.to ? `${byId[r.to] ? byId[r.to].name : r.s.to.name}` : `New copy on ${mainName}`;
+    if (r.s.reason === "liked") { cell.append(svcBadge(data.main), " ", r.s.to.name); return cell; }
+    const show = () => {
+      const select = h("select", { onchange: e => { r.to = e.target.value ? Number(e.target.value) : null; r.on = true; draw(); } },
+        h("option", { value: "" }, `New copy on ${mainName}`),
+        data.targets.map(t => h("option", { value: t.id, selected: t.id === r.to }, `${t.name} (${t.tracks})`)));
+      cell.replaceChildren(select);
+      select.focus();
+    };
+    cell.append(svcBadge(data.main), " ", h("a", { href: "javascript:void 0", title: "Choose another playlist", onclick: show }, label()));
+    return cell;
+  };
+  const groups = [["liked", "Liked songs"], ["same name", `Same name on ${mainName}`], ["only here", `Not on ${mainName} yet: Segue can make a copy`]];
+  function draw() {
+    if (!rows.some(r => showFollowed || r.s.from.kind !== "followed")) {
+      return list.replaceChildren(h("p", { class: "notice" }, `Your own playlists are all linked to ${mainName} already.`));
+    }
+    list.replaceChildren(...groups.map(([reason, title]) => {
+      const these = rows.filter(r => r.s.reason === reason && (showFollowed || r.s.from.kind !== "followed"));
+      if (!these.length) return null;
+      return h("div", { style: "margin-top:12px" },
+        h("div", { class: "row" }, h("strong", {}, title), h("span", { class: "spacer" }),
+          h("button", { class: "ghost small", onclick: () => { these.forEach(r => r.on = true); draw(); } }, "All"),
+          h("button", { class: "ghost small", onclick: () => { these.forEach(r => r.on = false); draw(); } }, "None")),
+        h("table", { class: "table", style: "margin-top:6px" }, h("tbody", {}, these.map(r => h("tr", { class: r.on ? "selected" : "" },
+          h("td", { class: "check-cell" }, h("input", { type: "checkbox", checked: r.on, "aria-label": "Link " + r.s.from.name, onchange: e => { r.on = e.target.checked; draw(); } })),
+          h("td", {}, svcBadge(r.s.from.service), " ", r.s.from.name, h("span", { class: "muted small" }, ` ${r.s.from.tracks}`),
+            r.s.from.kind === "followed" ? h("span", { class: "tag" }, "followed") : null),
+          h("td", { class: "muted" }, "→"),
+          targetCell(r))))));
+    }).filter(Boolean));
+  }
+  draw();
+  const body = h("div", {},
+    h("p", { class: "muted" }, `Tick the playlists to keep in step with ${mainName}. Linking changes nothing yet: the next sync copies the songs.`),
+    followed ? h("label", { class: "check" }, h("input", { type: "checkbox", onchange: e => { showFollowed = e.target.checked; draw(); } }),
+      `Show playlists you follow (${followed})`) : null,
+    list);
+  const chosen = await dialog("Link playlists", body, [
+    { label: "Cancel", value: false },
+    { label: "Link the ticked playlists", class: "primary", value: () => rows.filter(r => r.on && (showFollowed || r.s.from.kind !== "followed")) }]);
+  if (!chosen || !chosen.length) return;
+  try {
+    const r = await api("sync/link", { links: chosen.map(c => ({ from_id: c.s.from.id, to_id: c.to, to_service: data.main })) });
+    toast(`Linked ${plural(r.linked, "playlist")}. Press Sync now to copy the songs.`, "ok");
+    for (const e of r.errors) toast(e, "error");
+  } catch (e) { toast(e.message, "error"); }
+  render();
 }
 
 // Needs a look

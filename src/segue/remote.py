@@ -204,11 +204,13 @@ def pending_pushes(store: Store, services: dict[str, Service]) -> list[_Target]:
         elif current is not None and current.entries != remote.entries:
             _adopt_service_fields(store, pid, current, remote, svc)
     created = _created_by_organizing(store)
+    from .sync import link_targets  # here: sync builds on this module
+    made_for = link_targets(store)
     for summary in store.playlist_summaries():
         if summary.id in linked:
             continue
-        if summary.id in created:  # made by organizing: goes to every destination
-            for svc in destinations(store):
+        if summary.id in created:  # made by organizing: goes to every destination; made by a sync: to its service
+            for svc in [made_for[summary.id]] if summary.id in made_for else destinations(store):
                 targets.append(_Target(summary.id, svc, None, None, store.playlist_state(summary.id)))
         elif summary.source and summary.source.service in services and summary.kind != "liked":
             # came from a service but isn't linked (e.g. restored after a delete): back to that service

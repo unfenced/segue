@@ -231,3 +231,5 @@ kbd { font: 12px ui-monospace, Menlo, monospace; padding: 1px 5px; border: 1px s
 .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .compare > div { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
 @media (max-width: 720px) { .compare { grid-template-columns: 1fr; } }
+.progress.busy-bar > div { width: 30% !important; animation: slide 1.2s ease-in-out infinite alternate; }
+@keyframes slide { from { margin-left: 0; } to { margin-left: 70%; } }
